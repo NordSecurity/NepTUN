@@ -42,7 +42,7 @@ thiserror = { version = "2", optional = true }
 subtle = "2.6.1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = [
+nix = { version = "0.31.4", default-features = false, features = [
     "ioctl",
     "poll",
     "time",
