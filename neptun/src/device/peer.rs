@@ -231,9 +231,9 @@ mod tests {
     // Introduced this test to prevent LLT-5351 recurring in the future:
     #[test]
     fn test_connect_endpoint() {
-        let a_secret_key = StaticSecret::random_from_rng(rand_core::OsRng);
+        let a_secret_key = StaticSecret::random();
 
-        let b_secret_key = StaticSecret::random_from_rng(rand_core::OsRng);
+        let b_secret_key = StaticSecret::random();
         let b_public_key = PublicKey::from(&b_secret_key);
 
         let tunnel = Tunn::new(a_secret_key, b_public_key, None, None, 0, None).unwrap();
@@ -252,9 +252,9 @@ mod tests {
     const ENDPOINT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321);
 
     fn peer_with_protect(protect: &RecordingProtect) -> Peer {
-        let a_secret_key = StaticSecret::random_from_rng(rand_core::OsRng);
+        let a_secret_key = StaticSecret::random();
 
-        let b_secret_key = StaticSecret::random_from_rng(rand_core::OsRng);
+        let b_secret_key = StaticSecret::random();
         let b_public_key = PublicKey::from(&b_secret_key);
 
         let tunnel = Tunn::new(a_secret_key, b_public_key, None, None, 0, None).unwrap();

@@ -31,7 +31,7 @@ tracing =  { version = "0.1.44", default-features = false }
 ip_network = "0.4.1"
 ip_network_table = "0.2.0"
 ring = { version = "0.17.14", default-features = false }
-x25519-dalek = { version = "=2.0.1", features = ["reusable_secrets", "static_secrets"], default-features = false }
+x25519-dalek = { version = "=3.0.0", features = ["reusable_secrets", "static_secrets", "getrandom"], default-features = false }
 rand_core = { version = "0.6.4", features = ["getrandom"], default-features = false }
 chacha20poly1305 = { features = ["alloc"], default-features = false, version = "0.11" }
 aead = { version = "0.6", default-features = false }

@@ -1901,9 +1901,9 @@ mod tests {
             max_inter_thread_batched_pkts: None,
         };
 
-        let device_secret = x25519::StaticSecret::random_from_rng(&mut OsRng);
+        let device_secret = x25519::StaticSecret::random();
         let device_public = x25519::PublicKey::from(&device_secret);
-        let client_secret = x25519::StaticSecret::random_from_rng(&mut OsRng);
+        let client_secret = x25519::StaticSecret::random();
         let client_public = x25519::PublicKey::from(&client_secret);
 
         let mut device = Device::new_with_mock_tun(tun, MOCK_MTU, config).unwrap();

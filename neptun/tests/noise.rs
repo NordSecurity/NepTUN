@@ -52,10 +52,10 @@ impl WGClient {
 }
 
 async fn setup() -> (WGClient, WGClient) {
-    let a_secret_key = StaticSecret::random_from_rng(&mut rand_core::OsRng);
+    let a_secret_key = StaticSecret::random();
     let a_public_key = PublicKey::from(&a_secret_key);
 
-    let b_secret_key = StaticSecret::random_from_rng(&mut rand_core::OsRng);
+    let b_secret_key = StaticSecret::random();
     let b_public_key = PublicKey::from(&b_secret_key);
 
     let a = WGClient::new(a_secret_key, b_public_key).await;

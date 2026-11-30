@@ -2,7 +2,6 @@ use std::{fs::File, io::Write};
 
 use base64::prelude::*;
 use neptun::x25519::{PublicKey, StaticSecret};
-use rand_core::OsRng;
 
 use crate::types::XRayResult;
 
@@ -13,7 +12,7 @@ pub struct KeyPair {
 
 impl KeyPair {
     pub fn new() -> Self {
-        let private = StaticSecret::random_from_rng(OsRng);
+        let private = StaticSecret::random();
         let public = PublicKey::from(&private);
         Self { private, public }
     }
