@@ -143,6 +143,23 @@ where
     }
 }
 
+/// Lets a peer's connected socket bind the listen port
+///
+/// Darwin allows the bind only if both the joining socket and the sockets already
+/// on the port all have SO_REUSEPORT; Linux only needs SO_REUSEADDR, so this is
+/// a no-op on non-Apple
+fn share_listen_port(socket: &socket2::Socket) -> io::Result<()> {
+    if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
+        socket.set_reuse_port(true)
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("i/o error: {0}")]
@@ -508,8 +525,8 @@ impl DeviceHandle {
     pub fn drop_connected_sockets(&self) {
         self.device.read().request_drop_connected_sockets();
 
-        // No connected sockets on Apple; rebuild the shared socket instead,
-        // or it wedges with EAGAIN after a network change (LLT-7562).
+        // Apple also needs the listen sockets rebuilt, or they
+        // wedge with EAGAIN after a network change (LLT-7562).
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             let rebuilt = self.device.read().try_writeable(
@@ -876,6 +893,12 @@ impl Device {
         udp_sock4.set_nonblocking(true)?;
         udp_sock6.set_nonblocking(true)?;
 
+        // After the bind, so the listen socket can't join a port someone else holds
+        if self.config.use_connected_socket {
+            share_listen_port(&udp_sock4)?;
+            share_listen_port(&udp_sock6)?;
+        }
+
         let udp_sock4 = ProtectedSocket::new(&*self.config.protect, udp_sock4);
         let udp_sock6 = ProtectedSocket::new(&*self.config.protect, udp_sock6);
 
@@ -1101,18 +1124,24 @@ impl Device {
         self.update_endpoint(peer, message.src);
     }
 
-    fn uses_connected_sockets(&self) -> bool {
-        cfg!(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "tvos"
-        ))) && self.config.use_connected_socket
+    // On Apple, loopback peers stay on the listen sockets
+    fn uses_connected_socket(&self, addr: SocketAddr) -> bool {
+        self.config.use_connected_socket
+            && !(cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos"
+            )) && addr.ip().to_canonical().is_loopback())
+    }
+
+    fn needs_endpoint_update(&self, peer: &Peer, addr: SocketAddr) -> bool {
+        peer.needs_endpoint_update(addr, self.uses_connected_socket(addr))
     }
 
     fn update_endpoint(&self, peer: &Peer, addr: SocketAddr) {
         let mut conn_skts_changed = peer.set_endpoint(addr);
 
-        if self.uses_connected_sockets() {
+        if self.uses_connected_socket(addr) {
             match peer.connect_endpoint(self.listen_port, self.config.skt_buffer_size) {
                 Ok(()) => conn_skts_changed = true,
                 Err(Error::Connect(_)) => {}
@@ -1598,7 +1627,30 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+    fn listen_port_is_shared_only_with_connected_sockets_on_darwin() {
+        let is_apple = cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        ));
+        let (mut device, _far) = mock_device();
+        device.open_listen_socket(0).unwrap();
+        assert!(!device.udp4.as_ref().unwrap().reuse_port().unwrap());
+        assert!(!device.udp6.as_ref().unwrap().reuse_port().unwrap());
+
+        device.config.use_connected_socket = true;
+        device.open_listen_socket(0).unwrap();
+        assert_eq!(
+            device.udp4.as_ref().unwrap().reuse_port().unwrap(),
+            is_apple
+        );
+        assert_eq!(
+            device.udp6.as_ref().unwrap().reuse_port().unwrap(),
+            is_apple
+        );
+    }
+
+    #[test]
     fn protector_tracks_connected_sockets_in_use() {
         let protect = RecordingProtect::default();
         let (mut device, _far) = mock_device_with_protect(Arc::new(protect.clone()));
@@ -1620,8 +1672,16 @@ mod tests {
             .collect();
 
         let connect_all = |device: &Device| {
+            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
             for (peer, addr) in &peers {
                 device.update_endpoint(peer, *addr);
+            }
+            // Loopback ensures a reachable address for the test, but on Apple the device
+            // doesn't connect loopback peers, so connect them directly
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+            for (peer, addr) in &peers {
+                peer.set_endpoint(*addr);
+                peer.connect_endpoint(device.listen_port, None).unwrap();
             }
         };
         let in_use = |device: &Device| -> HashSet<RawFd> {
@@ -1649,6 +1709,61 @@ mod tests {
         drop(device);
         assert!(protect.registered().is_empty());
         protect.assert_unregistered_before_close();
+    }
+
+    #[test]
+    fn loopback_peers_are_not_connected_on_apple() {
+        let is_apple = cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        ));
+        let (mut device, _far) = mock_device();
+        let remote = [
+            SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 51820)),
+            SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 51820)),
+        ];
+        let loopback = [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 51820)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 51820)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 51820)),
+        ];
+
+        for addr in remote.iter().chain(&loopback) {
+            assert!(!device.uses_connected_socket(*addr));
+        }
+
+        device.config.use_connected_socket = true;
+        for addr in remote {
+            assert!(device.uses_connected_socket(addr));
+        }
+        for addr in loopback {
+            assert_eq!(device.uses_connected_socket(addr), !is_apple, "{addr}");
+        }
+    }
+
+    // Inbound and endpoint updates must agree on connected sockets, or a peer left
+    // without one will keep requesting an endpoint update for every single packet
+    #[test]
+    fn updated_loopback_peer_needs_no_further_endpoint_update() {
+        let (mut device, _far) = mock_device();
+        device.config.use_connected_socket = true;
+        device.set_key(x25519::StaticSecret::random_from_rng(&mut OsRng));
+        device.open_listen_socket(0).unwrap();
+        let key = x25519::StaticSecret::random_from_rng(&mut OsRng);
+        let peer = device
+            .new_peer(x25519::PublicKey::from(&key), None, &[], None, None)
+            .unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 50000));
+
+        assert!(device.needs_endpoint_update(&peer, addr));
+        device.update_endpoint(&peer, addr);
+
+        assert_eq!(
+            peer.endpoint().conn.is_some(),
+            device.uses_connected_socket(addr)
+        );
+        assert!(!device.needs_endpoint_update(&peer, addr));
     }
 
     /// Regression test for LLT-7562: a network change must rebuild the listen
@@ -1716,9 +1831,9 @@ mod tests {
         protect.assert_unregistered_before_close();
     }
 
-    /// Regression test for LLT-7521: on Apple platforms the UDP handler must
-    /// update the peer's endpoint to the source address of the last valid
-    /// packet (WireGuard roaming), since connected sockets are not used there.
+    /// Regression test for LLT-7521: without connected sockets, the UDP handler
+    /// must update the peer's endpoint to the source address of the last valid
+    /// packet (WireGuard roaming).
     #[test]
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     fn udp_handler_updates_peer_endpoint_on_roaming() {

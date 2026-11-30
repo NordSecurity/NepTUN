@@ -305,7 +305,7 @@ impl<'a> InboundView<'a> {
                 continue;
             }
 
-            if peer.needs_endpoint_update(sock_addr, self.device.uses_connected_sockets())
+            if self.device.needs_endpoint_update(peer, sock_addr)
                 && peer.request_endpoint(sock_addr)
             {
                 self.device.notify_control();
