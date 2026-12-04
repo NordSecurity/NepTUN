@@ -40,7 +40,10 @@ mock_instant = { version = "0.6", optional = true }
 socket2 = { version = "0.6", features = ["all"], optional = true }
 thiserror = { version = "2", optional = true }
 subtle = "2.6.1"
-aegis = "0.9.22"
+# Pinned: hardware support for AEGIS, as determined in `src/noise/ciphersuite.rs`, must stay in sync
+# with underlying libaegis's CPU requirements. On bump, recheck that NepTUN never advertises a variant
+# that libaegis wouldn't run hardware-accelerated.
+aegis = "=0.9.22"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.4", default-features = false, features = [
