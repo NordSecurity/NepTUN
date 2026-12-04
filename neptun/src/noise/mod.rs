@@ -2,8 +2,7 @@
 // Copyright (c) 2019-2024 Cloudflare, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
-mod ciphersuite;
-
+pub(crate) mod ciphersuite;
 pub mod errors;
 pub mod handshake;
 pub mod rate_limiter;
