@@ -36,6 +36,7 @@ mod test_protect;
 use crate::device::inbound::Inbound;
 use crate::device::outbound::Outbound;
 use crate::device::waker::Waker;
+use crate::noise::ciphersuite::{hardware_supported_ciphers, Cipher};
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::parse_handshake_anon;
 use crate::noise::rate_limiter::RateLimiter;
@@ -49,7 +50,7 @@ use peer::{AllowedIP, Peer};
 use poll::{EventPoll, EventRef, WaitResult};
 use rand_core::{OsRng, RngCore};
 use socket2::{Domain, Protocol, Type};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufReader, BufWriter};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::RawFd;
@@ -341,6 +342,8 @@ pub struct Device {
     conns_drop_requested: AtomicBool,
 
     net_sockets: Arc<packet_workers::NetSockets>,
+
+    supported_ciphers: BTreeSet<Cipher>,
 }
 
 struct ControlThreadData {
@@ -799,7 +802,8 @@ impl Device {
         // Create a tunnel device
         let iface = Arc::new(tun.set_non_blocking()?);
         let mtu = iface.mtu()?;
-        Self::new_with_iface(iface, mtu, config)
+        let supported_ciphers = hardware_supported_ciphers();
+        Self::new_with_iface(iface, mtu, config, supported_ciphers)
     }
 
     #[cfg(test)]
@@ -809,13 +813,19 @@ impl Device {
         config: DeviceConfig,
     ) -> Result<Device, Error> {
         let iface = Arc::new(tun.set_non_blocking()?);
-        Self::new_with_iface(iface, mtu, config)
+        Self::new_with_iface(
+            iface,
+            mtu,
+            config,
+            BTreeSet::from([Cipher::Chacha20Poly1305]),
+        )
     }
 
     fn new_with_iface(
         iface: Arc<TunSocket>,
         mtu: usize,
         config: DeviceConfig,
+        supported_ciphers: BTreeSet<Cipher>,
     ) -> Result<Device, Error> {
         let poll = EventPoll::<Handler>::new()?;
 
@@ -846,6 +856,7 @@ impl Device {
             handshake_queue: Mutex::new(VecDeque::new()),
             conns_drop_requested: AtomicBool::new(false),
             net_sockets: Default::default(),
+            supported_ciphers,
         };
 
         if device.config.open_uapi_socket {
