@@ -5,6 +5,7 @@
 use parking_lot::{Mutex, RwLock};
 use socket2::{Domain, Protocol, Type};
 
+use std::collections::BTreeSet;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 use std::os::fd::AsFd;
 
@@ -17,6 +18,7 @@ use std::sync::Arc;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 use crate::device::modify_skt_buffer_size;
 use crate::device::{share_listen_port, AllowedIps, Error, ExternalGuard, MakeExternalNeptun};
+use crate::noise::ciphersuite::{self, Cipher};
 use crate::noise::Tunn;
 use crate::serialization::PubKey;
 
@@ -41,6 +43,7 @@ pub struct Peer {
     allowed_ips: RwLock<AllowedIps<()>>,
     preshared_key: RwLock<Option<[u8; 32]>>,
     protect: Arc<dyn MakeExternalNeptun>,
+    supported_ciphers: RwLock<BTreeSet<Cipher>>,
     // control plane fields
     handshake_requested: AtomicBool,
     flush_requested: AtomicBool,
@@ -97,6 +100,7 @@ impl Peer {
             allowed_ips: RwLock::new(allowed_ips.iter().map(|ip| (ip, ())).collect()),
             preshared_key: RwLock::new(preshared_key),
             protect,
+            supported_ciphers: RwLock::new(BTreeSet::from([Cipher::Chacha20Poly1305])),
             handshake_requested: AtomicBool::new(false),
             flush_requested: AtomicBool::new(false),
             endpoint_requested: AtomicBool::new(false),
@@ -302,6 +306,23 @@ impl Peer {
 
     pub fn set_allowed_ips(&self, allowed_ips: &[AllowedIP]) {
         *self.allowed_ips.write() = allowed_ips.iter().map(|ip| (ip, ())).collect();
+    }
+
+    pub(crate) fn supported_ciphers(&self) -> parking_lot::RwLockReadGuard<'_, BTreeSet<Cipher>> {
+        self.supported_ciphers.read()
+    }
+
+    pub(crate) fn set_ciphers(
+        &self,
+        mut ciphers: BTreeSet<Cipher>,
+        device_supported: &BTreeSet<Cipher>,
+    ) {
+        // ensure the default cipher is always in the set
+        ciphers.insert(Cipher::Chacha20Poly1305);
+        self.tunnel
+            .lock()
+            .set_cipher(ciphersuite::select_cipher(&ciphers, device_supported));
+        *self.supported_ciphers.write() = ciphers;
     }
 
     pub fn preshared_key(&self) -> Option<[u8; 32]> {
