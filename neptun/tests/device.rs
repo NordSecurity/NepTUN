@@ -344,6 +344,15 @@ impl WGHandle {
         self.wg_set(&req)
     }
 
+    /// Set a peer's supported ciphers, adding the peer if it doesn't exist yet
+    fn wg_set_peer_ciphers(&self, key: &PublicKey, ciphers: Option<&str>) -> String {
+        let mut cmd = format!("public_key={}", encode(key.as_bytes()));
+        if let Some(ciphers) = ciphers {
+            let _ = write!(cmd, "\nsupported_ciphers={ciphers}");
+        }
+        self.wg_set(&cmd)
+    }
+
     /// Add a new known peer
     fn add_peer(&mut self, peer: Arc<Peer>) {
         self.wg_set_peer(
@@ -362,6 +371,23 @@ fn temp_path() -> String {
     SystemRandom::new().fill(&mut buf[..]).unwrap();
     path.push_str(&encode(buf));
     path
+}
+
+fn wg_with_private_key() -> WGHandle {
+    let wg = WGHandle::init("192.0.2.0".parse().unwrap(), "::2".parse().unwrap());
+    assert_eq!(
+        wg.wg_set_key(StaticSecret::random_from_rng(OsRng)),
+        "errno=0\n\n"
+    );
+    wg
+}
+
+fn peer_supported_ciphers<'a>(get: &'a str, key: &PublicKey) -> Option<&'a str> {
+    let key = encode(key.as_bytes());
+    get.split("public_key=")
+        .find(|section| section.starts_with(key.as_str()))?
+        .lines()
+        .find_map(|line| line.strip_prefix("supported_ciphers="))
 }
 
 #[test]
@@ -440,6 +466,7 @@ fn test_wireguard_set() {
             cidr: 100,
         },
     ];
+    let supported_ciphers = "AEAD_CHACHA20_POLY1305";
 
     assert_eq!(
         wg.wg_set_peer(&peer_pub_key, &endpoint, &allowed_ips),
@@ -456,6 +483,7 @@ fn test_wireguard_set() {
                  endpoint={}\n\
                  allowed_ip={}/{}\n\
                  allowed_ip={}/{}\n\
+                 supported_ciphers={}\n\
                  rx_bytes=0\n\
                  tx_bytes=0\n\
                  errno=0\n\n",
@@ -466,8 +494,114 @@ fn test_wireguard_set() {
             allowed_ips[0].ip,
             allowed_ips[0].cidr,
             allowed_ips[1].ip,
-            allowed_ips[1].cidr
+            allowed_ips[1].cidr,
+            supported_ciphers
         )
+    );
+}
+
+#[test]
+fn test_set_supported_ciphers_on_new_peer() {
+    let wg = wg_with_private_key();
+    let cases = &[
+        (None, "AEAD_CHACHA20_POLY1305"),
+        (
+            Some("AEAD_AEGIS256"),
+            "AEAD_CHACHA20_POLY1305,AEAD_AEGIS256",
+        ),
+        (
+            Some("AEAD_AEGIS256X2,AEAD_CHACHA20_POLY1305"),
+            "AEAD_CHACHA20_POLY1305,AEAD_AEGIS256X2",
+        ),
+        (
+            Some("AEAD_AEGIS256X4,AEAD_CHACHA20_POLY1305,AEAD_AEGIS256X4"),
+            "AEAD_CHACHA20_POLY1305,AEAD_AEGIS256X4",
+        ),
+    ];
+
+    for &(ciphers, expected) in cases {
+        let peer = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+        assert_eq!(wg.wg_set_peer_ciphers(&peer, ciphers), "errno=0\n\n");
+        assert_eq!(peer_supported_ciphers(&wg.wg_get(), &peer), Some(expected));
+    }
+}
+
+#[test]
+fn test_set_invalid_supported_ciphers_is_rejected() {
+    let wg = wg_with_private_key();
+    let peer = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+    let initial = "AEAD_CHACHA20_POLY1305,AEAD_AEGIS256";
+    assert_eq!(wg.wg_set_peer_ciphers(&peer, Some(initial)), "errno=0\n\n");
+
+    let invalid = [
+        "",
+        "UNSUPPORTED_CIPHER",
+        "AEAD_AEGIS256X2 ,AEAD_CHACHA20_POLY1305", // whitespace is not allowed
+        "AEAD_AEGIS256X2,AEAD_CHACHA20_POLY1305,UNSUPPORTED_CIPHER",
+    ];
+
+    for ciphers in invalid {
+        assert_eq!(
+            wg.wg_set_peer_ciphers(&peer, Some(ciphers)),
+            format!("errno={}\n\n", nix::errno::Errno::EINVAL as i32)
+        );
+        // supported ciphers on the peer has not changed from the initial values
+        assert_eq!(peer_supported_ciphers(&wg.wg_get(), &peer), Some(initial));
+    }
+}
+
+#[test]
+fn test_update_supported_ciphers_replace_existing() {
+    let wg = wg_with_private_key();
+    let peer = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+
+    // initialize ciphers on the peer
+    let initial = "AEAD_CHACHA20_POLY1305,AEAD_AEGIS256,AEAD_AEGIS256X2";
+    assert_eq!(wg.wg_set_peer_ciphers(&peer, Some(initial)), "errno=0\n\n");
+    assert_eq!(peer_supported_ciphers(&wg.wg_get(), &peer), Some(initial));
+
+    // update supported_ciphers
+    let updated = "AEAD_CHACHA20_POLY1305";
+    assert_eq!(wg.wg_set_peer_ciphers(&peer, Some(updated)), "errno=0\n\n");
+    assert_eq!(peer_supported_ciphers(&wg.wg_get(), &peer), Some(updated));
+}
+
+#[test]
+fn test_set_without_supported_ciphers_keeps_existing() {
+    let wg = wg_with_private_key();
+    let peer = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+
+    // initialize ciphers on the peer
+    let initial = "AEAD_CHACHA20_POLY1305,AEAD_AEGIS256,AEAD_AEGIS256X2";
+    assert_eq!(wg.wg_set_peer_ciphers(&peer, Some(initial)), "errno=0\n\n");
+    assert_eq!(peer_supported_ciphers(&wg.wg_get(), &peer), Some(initial));
+
+    // no supported_ciphers is sent on update
+    assert_eq!(wg.wg_set_peer_ciphers(&peer, None), "errno=0\n\n");
+    assert_eq!(peer_supported_ciphers(&wg.wg_get(), &peer), Some(initial));
+}
+
+#[test]
+fn test_supported_ciphers_do_not_carry_over_to_next_peer() {
+    let wg = wg_with_private_key();
+    let first = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+    let second = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+
+    let cmd = format!(
+        "public_key={}\nsupported_ciphers=AEAD_AEGIS256\npublic_key={}",
+        encode(first.as_bytes()),
+        encode(second.as_bytes()),
+    );
+    assert_eq!(wg.wg_set(&cmd), "errno=0\n\n");
+
+    let result = wg.wg_get();
+    assert_eq!(
+        peer_supported_ciphers(&result, &first),
+        Some("AEAD_CHACHA20_POLY1305,AEAD_AEGIS256")
+    );
+    assert_eq!(
+        peer_supported_ciphers(&result, &second),
+        Some("AEAD_CHACHA20_POLY1305")
     );
 }
 

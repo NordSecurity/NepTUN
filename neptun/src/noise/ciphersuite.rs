@@ -25,6 +25,30 @@ define_ciphers! {
     Aegis256x4,
 }
 
+impl Cipher {
+    /// Supported IANA registry AEAD cipher name
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Cipher::Chacha20Poly1305 => "AEAD_CHACHA20_POLY1305",
+            Cipher::Aegis256 => "AEAD_AEGIS256",
+            Cipher::Aegis256x2 => "AEAD_AEGIS256X2",
+            Cipher::Aegis256x4 => "AEAD_AEGIS256X4",
+        }
+    }
+}
+
+impl std::str::FromStr for Cipher {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Cipher::ALL
+            .iter()
+            .copied()
+            .find(|c| c.as_str() == s)
+            .ok_or(())
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 fn is_hw_accelerated(cipher: Cipher) -> bool {
     use std::arch::is_x86_feature_detected as supports;
@@ -152,6 +176,33 @@ mod test {
                 "peer supported ciphers: {peer:?}, \
                 hardware supported ciphers: {hw:?}, expected: {expected:?}"
             );
+        }
+    }
+
+    #[test]
+    fn ciphers_map_to_iana_names() {
+        let names = [
+            (Cipher::Chacha20Poly1305, "AEAD_CHACHA20_POLY1305"),
+            (Cipher::Aegis256, "AEAD_AEGIS256"),
+            (Cipher::Aegis256x2, "AEAD_AEGIS256X2"),
+            (Cipher::Aegis256x4, "AEAD_AEGIS256X4"),
+        ];
+        assert_eq!(
+            names.len(),
+            Cipher::ALL.len(),
+            "each cipher has a corresponding IANA name"
+        );
+
+        for (cipher, name) in names {
+            assert_eq!(cipher.as_str(), name);
+            assert_eq!(name.parse::<Cipher>(), Ok(cipher));
+        }
+    }
+
+    #[test]
+    fn unknown_cipher_names_are_rejected() {
+        for name in ["", " AEAD_AEGIS256 ", "anything_else"] {
+            assert_eq!(name.parse::<Cipher>(), Err(()), "{name:?}");
         }
     }
 }

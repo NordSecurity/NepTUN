@@ -699,6 +699,7 @@ impl Device {
         replace_ips: bool,
         endpoint: Option<SocketAddr>,
         allowed_ips: &[AllowedIP],
+        supported_ciphers: Option<BTreeSet<Cipher>>,
         keepalive: Option<u16>,
         preshared_key: Option<[u8; 32]>,
     ) -> Result<(), Error> {
@@ -731,13 +732,24 @@ impl Device {
             for AllowedIP { addr, cidr } in allowed_ips {
                 self.peers_by_ip.insert(*addr, *cidr as _, Arc::clone(peer));
             }
+
+            if let Some(ciphers) = supported_ciphers {
+                peer.set_ciphers(ciphers, &self.supported_ciphers);
+            }
         } else {
             if update_only {
                 return Ok(());
             }
 
             return self
-                .new_peer(pub_key, endpoint, allowed_ips, keepalive, preshared_key)
+                .new_peer(
+                    pub_key,
+                    endpoint,
+                    allowed_ips,
+                    supported_ciphers,
+                    keepalive,
+                    preshared_key,
+                )
                 .and(Ok(()));
         }
 
@@ -749,6 +761,7 @@ impl Device {
         pub_key: x25519_dalek::PublicKey,
         endpoint: Option<SocketAddr>,
         allowed_ips: &[AllowedIP],
+        supported_ciphers: Option<BTreeSet<Cipher>>,
         keepalive: Option<u16>,
         preshared_key: Option<[u8; 32]>,
     ) -> Result<Arc<Peer>, Error> {
@@ -780,6 +793,9 @@ impl Device {
             preshared_key,
             self.config.protect.clone(),
         ));
+        if let Some(ciphers) = supported_ciphers {
+            peer.set_ciphers(ciphers, &self.supported_ciphers);
+        }
 
         self.peers.insert(pub_key, Arc::clone(&peer));
         self.peers_by_idx.insert(next_index, Arc::clone(&peer));
@@ -1676,7 +1692,7 @@ mod tests {
             .map(|i| {
                 let key = x25519::StaticSecret::random_from_rng(&mut OsRng);
                 let peer = device
-                    .new_peer(x25519::PublicKey::from(&key), None, &[], None, None)
+                    .new_peer(x25519::PublicKey::from(&key), None, &[], None, None, None)
                     .unwrap();
                 (peer, SocketAddr::from((Ipv4Addr::LOCALHOST, 50000 + i)))
             })
@@ -1763,7 +1779,7 @@ mod tests {
         device.open_listen_socket(0).unwrap();
         let key = x25519::StaticSecret::random_from_rng(&mut OsRng);
         let peer = device
-            .new_peer(x25519::PublicKey::from(&key), None, &[], None, None)
+            .new_peer(x25519::PublicKey::from(&key), None, &[], None, None, None)
             .unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 50000));
 
@@ -1880,7 +1896,17 @@ mod tests {
         let listen_port = device.listen_port;
         // Deliberately no endpoint configured: it must be learned from packets.
         device
-            .update_peer(client_public, false, false, false, None, &[], None, None)
+            .update_peer(
+                client_public,
+                false,
+                false,
+                false,
+                None,
+                &[],
+                None,
+                None,
+                None,
+            )
             .unwrap();
 
         let interface_lock = Arc::new(Lock::new(device));

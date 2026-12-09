@@ -13,6 +13,7 @@ mod timers;
 
 use session::DATA_OFFSET;
 
+use crate::noise::ciphersuite::Cipher;
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::Handshake;
 use crate::noise::rate_limiter::RateLimiter;
@@ -78,6 +79,8 @@ pub struct Tunn {
     rate_limiter: Arc<RateLimiter>,
 
     pub peer_static_public: x25519_dalek::PublicKey,
+    /// Cipher suite to be used for the tunnel's encryption
+    cipher: Cipher,
 }
 
 type MessageType = u32;
@@ -403,6 +406,8 @@ impl Tunn {
             rate_limiter: rate_limiter.unwrap_or_else(|| {
                 Arc::new(RateLimiter::new(&static_public, PEER_HANDSHAKE_RATE_LIMIT))
             }),
+
+            cipher: Cipher::Chacha20Poly1305,
         };
 
         Ok(tunn)
@@ -881,6 +886,13 @@ impl Tunn {
 
     fn dequeue_packet(&mut self) -> Option<Vec<u8>> {
         self.packet_queue.pop_front()
+    }
+
+    pub(crate) fn set_cipher(&mut self, cipher: Cipher) {
+        if self.cipher != cipher {
+            self.cipher = cipher;
+            self.sessions.fill(None);
+        }
     }
 
     fn estimate_loss(&self) -> f32 {
@@ -1895,5 +1907,30 @@ mod tests {
             rx_before,
             "Rx bytes should not grow for a malformed packet."
         );
+    }
+
+    #[test]
+    fn setting_same_cipher_keeps_sessions() {
+        let (mut tun_a, mut tun_b) = create_two_tuns_and_handshake();
+        let encrypted = encrypt(&mut tun_a, &create_ipv4_udp_packet());
+
+        // tunnel started with the default ChaCha20-Poly1305, so the cipher doesn't change
+        tun_b.set_cipher(Cipher::Chacha20Poly1305);
+
+        assert!(tun_b.begin_rx(data_packet(&encrypted)).is_ok());
+    }
+
+    #[test]
+    fn changing_cipher_clears_sessions() {
+        let (mut tun_a, mut tun_b) = create_two_tuns_and_handshake();
+        let encrypted = encrypt(&mut tun_a, &create_ipv4_udp_packet());
+
+        // tunnel started with the default ChaCha20-Poly1305
+        tun_b.set_cipher(Cipher::Aegis256);
+
+        assert!(matches!(
+            tun_b.begin_rx(data_packet(&encrypted)),
+            Err(WireGuardError::NoCurrentSession)
+        ));
     }
 }
