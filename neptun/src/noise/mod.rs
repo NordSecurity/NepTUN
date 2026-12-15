@@ -83,11 +83,10 @@ pub struct Tunn {
     cipher: Cipher,
 }
 
-type MessageType = u32;
-const HANDSHAKE_INIT: MessageType = 1;
-const HANDSHAKE_RESP: MessageType = 2;
-const COOKIE_REPLY: MessageType = 3;
-const DATA: MessageType = 4;
+const HANDSHAKE_INIT: u8 = 1;
+const HANDSHAKE_RESP: u8 = 2;
+const COOKIE_REPLY: u8 = 3;
+const DATA: u8 = 4;
 
 pub const HANDSHAKE_INIT_SZ: u64 = 148;
 pub const HANDSHAKE_RESP_SZ: u64 = 92;
@@ -96,6 +95,7 @@ const DATA_OVERHEAD_SZ: u64 = 32;
 
 #[derive(Debug)]
 pub struct HandshakeInit<'a> {
+    cipher: Cipher,
     sender_idx: u32,
     unencrypted_ephemeral: &'a [u8; 32],
     encrypted_static: &'a [u8],
@@ -301,49 +301,59 @@ impl Tunn {
             return Err(WireGuardError::InvalidPacket);
         }
 
-        // Checks the type, as well as the reserved zero fields
-        let packet_type = u32::from_le_bytes(src[0..4].try_into().map_err(|e| {
+        // Checks the type, the reserved zero fields, and the cipher id
+        let message_header: [u8; 4] = src[..4].try_into().map_err(|e| {
             tracing::error!("Error getting packet type {}", e);
             WireGuardError::InvalidPacket
-        })?);
+        })?;
 
-        Ok(match (packet_type, src.len() as u64) {
-            (HANDSHAKE_INIT, HANDSHAKE_INIT_SZ) => Packet::HandshakeInit(HandshakeInit {
-                sender_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
-                    tracing::error!("Error getting HANDSHAKE_INIT sender_idx {}", e);
-                    WireGuardError::InvalidPacket
-                })?),
-                unencrypted_ephemeral: src[8..40].try_into().map_err(|e| {
-                    tracing::error!("Error getting HANDSHAKE_INIT unencrypted_ephemeral {}", e);
-                    WireGuardError::InvalidPacket
-                })?,
-                encrypted_static: &src[40..88],
-                encrypted_timestamp: &src[88..116],
-            }),
-            (HANDSHAKE_RESP, HANDSHAKE_RESP_SZ) => Packet::HandshakeResponse(HandshakeResponse {
-                sender_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
-                    tracing::error!("Error getting HANDSHAKE_RESP sender_idx {}", e);
-                    WireGuardError::InvalidPacket
-                })?),
-                receiver_idx: u32::from_le_bytes(src[8..12].try_into().map_err(|e| {
-                    tracing::error!("Error getting HANDSHAKE_RESP receiver_idx {}", e);
-                    WireGuardError::InvalidPacket
-                })?),
-                unencrypted_ephemeral: src[12..44].try_into().map_err(|e| {
-                    tracing::error!("Error getting HANDSHAKE_RESP unencrypted_ephemeral {}", e);
-                    WireGuardError::InvalidPacket
-                })?,
-                encrypted_nothing: &src[44..60],
-            }),
-            (COOKIE_REPLY, COOKIE_REPLY_SZ) => Packet::PacketCookieReply(PacketCookieReply {
-                receiver_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
-                    tracing::error!("Error getting COOKIE_REPLY receiver_idx {}", e);
-                    WireGuardError::InvalidPacket
-                })?),
-                nonce: &src[8..32],
-                encrypted_cookie: &src[32..64],
-            }),
-            (DATA, DATA_OVERHEAD_SZ..=u64::MAX) => Packet::PacketData(PacketData {
+        Ok(match (message_header, src.len() as u64) {
+            ([HANDSHAKE_INIT, 0, 0, cipher_id], HANDSHAKE_INIT_SZ) => {
+                Packet::HandshakeInit(HandshakeInit {
+                    cipher: Cipher::try_from(cipher_id).map_err(|_| {
+                        tracing::debug!(message = "Unknown cipher id", cipher_id);
+                        WireGuardError::InvalidPacket
+                    })?,
+                    sender_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
+                        tracing::error!("Error getting HANDSHAKE_INIT sender_idx {}", e);
+                        WireGuardError::InvalidPacket
+                    })?),
+                    unencrypted_ephemeral: src[8..40].try_into().map_err(|e| {
+                        tracing::error!("Error getting HANDSHAKE_INIT unencrypted_ephemeral {}", e);
+                        WireGuardError::InvalidPacket
+                    })?,
+                    encrypted_static: &src[40..88],
+                    encrypted_timestamp: &src[88..116],
+                })
+            }
+            ([HANDSHAKE_RESP, 0, 0, 0], HANDSHAKE_RESP_SZ) => {
+                Packet::HandshakeResponse(HandshakeResponse {
+                    sender_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
+                        tracing::error!("Error getting HANDSHAKE_RESP sender_idx {}", e);
+                        WireGuardError::InvalidPacket
+                    })?),
+                    receiver_idx: u32::from_le_bytes(src[8..12].try_into().map_err(|e| {
+                        tracing::error!("Error getting HANDSHAKE_RESP receiver_idx {}", e);
+                        WireGuardError::InvalidPacket
+                    })?),
+                    unencrypted_ephemeral: src[12..44].try_into().map_err(|e| {
+                        tracing::error!("Error getting HANDSHAKE_RESP unencrypted_ephemeral {}", e);
+                        WireGuardError::InvalidPacket
+                    })?,
+                    encrypted_nothing: &src[44..60],
+                })
+            }
+            ([COOKIE_REPLY, 0, 0, 0], COOKIE_REPLY_SZ) => {
+                Packet::PacketCookieReply(PacketCookieReply {
+                    receiver_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
+                        tracing::error!("Error getting COOKIE_REPLY receiver_idx {}", e);
+                        WireGuardError::InvalidPacket
+                    })?),
+                    nonce: &src[8..32],
+                    encrypted_cookie: &src[32..64],
+                })
+            }
+            ([DATA, 0, 0, 0], DATA_OVERHEAD_SZ..=u64::MAX) => Packet::PacketData(PacketData {
                 receiver_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
                     tracing::error!("Error getting DATA receiver_idx {}", e);
                     WireGuardError::InvalidPacket
@@ -710,6 +720,11 @@ impl Tunn {
             remote_idx = p.sender_idx
         );
 
+        if p.cipher != self.cipher {
+            tracing::debug!(message = "Cipher mismatch", offered = ?p.cipher, selected = ?self.cipher);
+            return Err(WireGuardError::InvalidPacket);
+        }
+
         let (packet, session) = self.handshake.receive_handshake_initialization(p, dst)?;
 
         // We received a valid handshake initialization
@@ -838,7 +853,7 @@ impl Tunn {
 
         let starting_new_handshake = !self.handshake.is_in_progress();
 
-        match self.handshake.format_handshake_initiation(dst) {
+        match self.handshake.format_handshake_initiation(dst, self.cipher) {
             Ok(packet) => {
                 tracing::debug!("Sending handshake_initiation");
 
@@ -892,6 +907,7 @@ impl Tunn {
         if self.cipher != cipher {
             self.cipher = cipher;
             self.sessions.fill(None);
+            self.handshake.clear_in_progress();
         }
     }
 

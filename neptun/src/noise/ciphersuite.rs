@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, convert::TryFrom};
 
 macro_rules! define_ciphers {
     ($($(#[$doc:meta])* $variant:ident),+ $(,)?) => {
@@ -35,6 +35,14 @@ impl Cipher {
             Cipher::Aegis256x4 => "AEAD_AEGIS256X4",
         }
     }
+
+    /// Cipher identifier used as indicator in the handshake initiation message
+    ///
+    /// The cipher's id corresponds to its preference order, which in turn matches the order
+    /// in which the enum variants are defined
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
 }
 
 impl std::str::FromStr for Cipher {
@@ -45,6 +53,18 @@ impl std::str::FromStr for Cipher {
             .iter()
             .copied()
             .find(|c| c.as_str() == s)
+            .ok_or(())
+    }
+}
+
+impl TryFrom<u8> for Cipher {
+    type Error = ();
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Cipher::ALL
+            .iter()
+            .copied()
+            .find(|c| c.wire_id() == value)
             .ok_or(())
     }
 }
@@ -203,6 +223,33 @@ mod test {
     fn unknown_cipher_names_are_rejected() {
         for name in ["", " AEAD_AEGIS256 ", "anything_else"] {
             assert_eq!(name.parse::<Cipher>(), Err(()), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn ciphers_map_to_wire_ids() {
+        for &cipher in Cipher::ALL {
+            // the id a cipher is encoded to on the wire
+            let id: u8 = match cipher {
+                Chacha20Poly1305 => 0,
+                Aegis256 => 1,
+                Aegis256x2 => 2,
+                Aegis256x4 => 3,
+            };
+            assert_eq!(
+                cipher.wire_id(),
+                id,
+                "{cipher:?}'s wire_id is {}, but it is expected to be {id}",
+                cipher.wire_id(),
+            );
+            assert_eq!(Cipher::try_from(id), Ok(cipher));
+        }
+    }
+
+    #[test]
+    fn unknown_wire_ids_are_rejected() {
+        for id in Cipher::ALL.len() as u8..=u8::MAX {
+            assert_eq!(Cipher::try_from(id), Err(()), "{id}");
         }
     }
 }

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::PacketData;
-use crate::noise::errors::WireGuardError;
+use crate::noise::{ciphersuite::Cipher, errors::WireGuardError};
 use parking_lot::Mutex;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +15,7 @@ pub struct Session {
     sender: LessSafeKey,
     sending_key_counter: AtomicUsize,
     receiving_key_counter: Mutex<ReceivingKeyCounterValidator>,
+    cipher: Cipher,
 }
 
 impl std::fmt::Debug for Session {
@@ -172,6 +173,7 @@ impl Session {
         peer_index: u32,
         receiving_key: [u8; 32],
         sending_key: [u8; 32],
+        cipher: Cipher,
     ) -> Result<Session, WireGuardError> {
         Ok(Session {
             receiving_index: local_index,
@@ -186,6 +188,7 @@ impl Session {
             ),
             sending_key_counter: AtomicUsize::new(0),
             receiving_key_counter: Mutex::new(Default::default()),
+            cipher,
         })
     }
 
@@ -232,7 +235,7 @@ impl Session {
         let (receiver_index, rest) = rest.split_at_mut(4);
         let (counter, data) = rest.split_at_mut(8);
 
-        message_type.copy_from_slice(&super::DATA.to_le_bytes());
+        message_type.copy_from_slice(&[super::DATA, 0, 0, 0]);
         receiver_index.copy_from_slice(&self.sending_index.to_le_bytes());
         counter.copy_from_slice(&sending_key_counter.to_le_bytes());
 
