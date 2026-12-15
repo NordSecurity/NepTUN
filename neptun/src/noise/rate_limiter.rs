@@ -147,7 +147,7 @@ impl RateLimiter {
 
         // msg.message_type = 3
         // msg.reserved_zero = { 0, 0, 0 }
-        message_type.copy_from_slice(&super::COOKIE_REPLY.to_le_bytes());
+        message_type.copy_from_slice(&[super::COOKIE_REPLY, 0, 0, 0]);
         // msg.receiver_index = little_endian(initiator.sender_index)
         receiver_index.copy_from_slice(&idx.to_le_bytes());
         let nonce_bytes = self.nonce()?;

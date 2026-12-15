@@ -160,11 +160,12 @@ fn api_get<R: Read, W: Write>(
     }
 
     for (k, peer) in d.peers.iter() {
-        let (keepalive, last_handshake_time, stats) = {
+        let (keepalive, last_handshake_time, current_session_cipher, stats) = {
             let tun = peer.tunnel.lock();
             (
                 tun.persistent_keepalive(),
                 tun.last_handshake_time(),
+                tun.current_session_cipher(),
                 tun.stats(),
             )
         };
@@ -193,6 +194,10 @@ fn api_get<R: Read, W: Write>(
             .map(|c| c.as_str())
             .collect();
         writeln!(writer, "supported_ciphers={}", ciphers.join(","));
+
+        if let Some(selected_cipher) = current_session_cipher {
+            writeln!(writer, "selected_cipher={}", selected_cipher.as_str());
+        }
 
         if let Some(last_handshake_time) = last_handshake_time {
             writeln!(
