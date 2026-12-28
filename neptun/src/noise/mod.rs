@@ -862,22 +862,52 @@ mod tests {
         (my_tun, their_tun)
     }
 
-    fn create_ipv4_udp_packet() -> Vec<u8> {
+    fn create_ipv4_udp_packet_with_payload(payload: &[u8]) -> Vec<u8> {
         let header =
             etherparse::PacketBuilder::ipv4([192, 168, 1, 2], [192, 168, 1, 3], 5).udp(5678, 23);
-        let payload = [0, 1, 2, 3];
         let mut packet = Vec::<u8>::with_capacity(header.size(payload.len()));
-        header.write(&mut packet, &payload).unwrap();
+        header.write(&mut packet, payload).unwrap();
         packet
     }
 
+    fn create_ipv4_udp_packet() -> Vec<u8> {
+        create_ipv4_udp_packet_with_payload(&[0, 1, 2, 3])
+    }
+
     fn create_large_ipv4_udp_packet() -> Vec<u8> {
-        let header =
-            etherparse::PacketBuilder::ipv4([192, 168, 1, 2], [192, 168, 1, 3], 5).udp(5678, 23);
-        let payload = [0u8; 1400];
-        let mut packet = Vec::<u8>::with_capacity(header.size(payload.len()));
-        header.write(&mut packet, &payload).unwrap();
-        packet
+        create_ipv4_udp_packet_with_payload(&[0u8; 1400])
+    }
+
+    fn encapsulate_payload(tun: &mut Tunn, payload: &[u8]) -> Vec<u8> {
+        let packet = create_ipv4_udp_packet_with_payload(payload);
+        let mut dst = vec![0u8; message_data_len(packet.len())];
+        let TunnResult::WriteToNetwork(datagram) = tun.encapsulate(&packet, &mut dst) else {
+            panic!("Failed to encrypt a packet of {} bytes.", packet.len());
+        };
+        datagram.to_vec()
+    }
+
+    fn decapsulate_payload(tun: &mut Tunn, datagram: &[u8]) -> Vec<u8> {
+        let mut dst = vec![0u8; datagram.len()];
+        let TunnResult::WriteToTunnel(packet, _) = tun.decapsulate(None, datagram, &mut dst) else {
+            panic!("Failed to decrypt a datagram of {} bytes.", datagram.len());
+        };
+        let parsed = etherparse::SlicedPacket::from_ip(packet).unwrap();
+        let Some(etherparse::TransportSlice::Udp(udp)) = parsed.transport else {
+            panic!("Expected a UDP packet.");
+        };
+        udp.payload().to_vec()
+    }
+
+    fn split_into_random_sizes(mut traffic: &[u8], max_size: usize) -> Vec<&[u8]> {
+        let mut payloads = Vec::new();
+        while !traffic.is_empty() {
+            let size = rand::random_range(1..=max_size).min(traffic.len());
+            let (payload, rest) = traffic.split_at(size);
+            payloads.push(payload);
+            traffic = rest;
+        }
+        payloads
     }
 
     #[cfg(feature = "mock-instant")]
@@ -1139,6 +1169,78 @@ mod tests {
             unreachable!();
         };
         assert_eq!(sent_packet_buf, recv_packet_buf);
+    }
+
+    #[test]
+    fn one_ip_packet_from_responder() {
+        let (mut initiator, mut responder) = create_two_tuns_and_handshake();
+
+        let sent_packet = create_ipv4_udp_packet();
+        let mut responder_dst = vec![0u8; message_data_len(sent_packet.len())];
+        let mut initiator_dst = vec![0u8; message_data_len(sent_packet.len())];
+
+        let TunnResult::WriteToNetwork(datagram) =
+            responder.encapsulate(&sent_packet, &mut responder_dst)
+        else {
+            panic!("Expected an encrypted packet.");
+        };
+        assert!(matches!(
+            Tunn::parse_incoming_packet(datagram),
+            Ok(Packet::PacketData(_))
+        ));
+
+        let TunnResult::WriteToTunnel(received_packet, _) =
+            initiator.decapsulate(None, datagram, &mut initiator_dst)
+        else {
+            panic!("Expected a decrypted packet.");
+        };
+        assert_eq!(sent_packet, received_packet);
+    }
+
+    #[test]
+    fn bidirectional_random_traffic() {
+        const TRAFFIC_SIZE: usize = 1024 * 1024;
+        const TUNNEL_MTU: usize = 1420;
+        const MAX_PAYLOAD_SIZE: usize =
+            TUNNEL_MTU - IPV4_MIN_HEADER_SIZE - etherparse::UdpHeader::LEN;
+
+        let (mut initiator, mut responder) = create_two_tuns_and_handshake();
+
+        let mut sent_by_initiator = vec![0u8; TRAFFIC_SIZE];
+        let mut sent_by_responder = vec![0u8; TRAFFIC_SIZE];
+        OsRng.fill_bytes(&mut sent_by_initiator);
+        OsRng.fill_bytes(&mut sent_by_responder);
+
+        let initiator_payloads = split_into_random_sizes(&sent_by_initiator, MAX_PAYLOAD_SIZE);
+        let responder_payloads = split_into_random_sizes(&sent_by_responder, MAX_PAYLOAD_SIZE);
+
+        let mut received_by_initiator = Vec::with_capacity(TRAFFIC_SIZE);
+        let mut received_by_responder = Vec::with_capacity(TRAFFIC_SIZE);
+
+        for i in 0..initiator_payloads.len().max(responder_payloads.len()) {
+            let to_responder = initiator_payloads
+                .get(i)
+                .map(|payload| encapsulate_payload(&mut initiator, payload));
+            let to_initiator = responder_payloads
+                .get(i)
+                .map(|payload| encapsulate_payload(&mut responder, payload));
+
+            if let Some(datagram) = to_responder {
+                received_by_responder.extend(decapsulate_payload(&mut responder, &datagram));
+            }
+            if let Some(datagram) = to_initiator {
+                received_by_initiator.extend(decapsulate_payload(&mut initiator, &datagram));
+            }
+        }
+
+        assert!(
+            received_by_responder == sent_by_initiator,
+            "Responder received different traffic than the initiator sent."
+        );
+        assert!(
+            received_by_initiator == sent_by_responder,
+            "Initiator received different traffic than the responder sent."
+        );
     }
 
     #[test]
