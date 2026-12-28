@@ -178,7 +178,11 @@ impl RateLimiter {
 
         tag_part.copy_from_slice(&tag);
 
-        Ok(&mut dst[..super::COOKIE_REPLY_SZ as usize])
+        let reply = &mut dst[..super::COOKIE_REPLY_SZ as usize];
+        if let Some(key) = &self.receiving_obfuscation_key {
+            mask_header(key, reply)?;
+        }
+        Ok(reply)
     }
 
     /// Verify the MAC fields on the datagram, and apply rate limiting if needed

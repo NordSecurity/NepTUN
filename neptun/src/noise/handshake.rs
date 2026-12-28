@@ -530,6 +530,13 @@ impl Handshake {
         self.params.sending_obfuscation_key.is_some()
     }
 
+    pub(crate) fn unmask_cookie_reply(&self, packet: &mut [u8]) -> Result<(), WireGuardError> {
+        let Some(key) = &self.params.sending_obfuscation_key else {
+            return Ok(());
+        };
+        mask_header(key, packet)
+    }
+
     pub(crate) fn has_cookie(&self) -> bool {
         self.cookies.write_cookie.is_some()
     }
@@ -800,7 +807,12 @@ impl Handshake {
                 dst.get(..mac2_off).ok_or(WireGuardError::InvalidIndex)?,
             )?
         } else {
-            [0u8; 16]
+            let mut random_mac2 = [0u8; 16];
+            if self.params.sending_obfuscation_key.is_some() {
+                use rand_core::RngCore;
+                OsRng.fill_bytes(&mut random_mac2);
+            }
+            random_mac2
         };
 
         dst.get_mut(mac2_off..)
@@ -1013,6 +1025,7 @@ impl Handshake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::noise::HANDSHAKE_INIT_SZ;
 
     #[test]
     fn chacha20_seal_rfc7530_test_vector() {
@@ -1066,5 +1079,38 @@ mod tests {
 
         aead_chacha20_open(&mut [], &key, counter, &encrypted_nothing, &aad)
             .expect("Should open what we just sealed");
+    }
+
+    #[test]
+    fn mac2_is_computed_from_the_cookie() {
+        const MAC2_SIZE: usize = 16;
+        const COOKIE: [u8; 16] = [0x42; 16];
+
+        for is_obfuscated in [false, true] {
+            let private_key = x25519::StaticSecret::random_from_rng(OsRng);
+            let public_key = x25519::PublicKey::from(&private_key);
+            let peer_private_key = x25519::StaticSecret::random_from_rng(OsRng);
+            let peer_public_key = x25519::PublicKey::from(&peer_private_key);
+            let mut handshake = Handshake::new(
+                private_key,
+                public_key,
+                peer_public_key,
+                0,
+                None,
+                is_obfuscated,
+            )
+            .unwrap();
+            handshake.cookies.write_cookie = Some(COOKIE);
+
+            let mut packet = [0u8; HANDSHAKE_INIT_SZ as usize];
+            handshake.format_handshake_initiation(&mut packet).unwrap();
+            if let Some(key) = &handshake.params.sending_obfuscation_key {
+                mask_header(key, &mut packet).unwrap();
+            }
+
+            let (message, mac2) = packet.split_at(packet.len() - MAC2_SIZE);
+            let expected_mac2 = b2s_keyed_mac_16(&COOKIE, message).unwrap();
+            assert_eq!(mac2, expected_mac2, "is obfuscated: {}", is_obfuscated);
+        }
     }
 }

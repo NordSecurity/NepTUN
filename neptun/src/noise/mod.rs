@@ -455,7 +455,7 @@ impl Tunn {
         let mut cookie = [0u8; COOKIE_REPLY_SZ as usize];
         // TODO: this is slow
         let mut datagram = datagram.to_vec();
-        if let Err(e) = self.rate_limiter.unmask(&mut datagram) {
+        if let Err(e) = self.unmask(&mut datagram) {
             return TunnResult::Err(e);
         }
         let packet = match self
@@ -624,6 +624,18 @@ impl Tunn {
         tracing::debug!("Did set cookie");
 
         Ok(TunnResult::Done)
+    }
+
+    fn unmask(&self, packet: &mut [u8]) -> Result<(), WireGuardError> {
+        // Try it the normal way, if it doesn't work and the size indicates the
+        // cookie, try the other key
+        self.rate_limiter.unmask(packet)?;
+        if packet.len() != COOKIE_REPLY_SZ as usize || Tunn::parse_incoming_packet(packet).is_ok() {
+            return Ok(());
+        }
+
+        self.rate_limiter.unmask(packet)?;
+        self.handshake.unmask_cookie_reply(packet)
     }
 
     /// Update the index of the currently used session, if needed
@@ -803,6 +815,11 @@ mod tests {
 
     use super::*;
     use rand_core::{OsRng, RngCore};
+    use std::collections::HashSet;
+
+    const MAC2_SIZE: usize = 16;
+    const NO_MAC2: [u8; MAC2_SIZE] = [0; MAC2_SIZE];
+    const FORCE_RESEND: bool = true;
 
     fn create_two_tuns(is_obfuscated: bool) -> (Tunn, Tunn) {
         let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
@@ -1001,6 +1018,116 @@ mod tests {
         their_tun.rate_limiter.unmask(&mut keepalive).unwrap();
         let packet = Tunn::parse_incoming_packet(&keepalive).unwrap();
         assert!(matches!(packet, Packet::PacketData(_)));
+    }
+
+    fn mac2_of_handshake_messages(is_obfuscated: bool) -> Vec<[u8; MAC2_SIZE]> {
+        const INITIATIONS: usize = 10;
+
+        let (mut initiator, mut responder) = create_two_tuns(is_obfuscated);
+        let mut messages = Vec::new();
+        for _ in 0..INITIATIONS {
+            let mut dst = [0u8; HANDSHAKE_INIT_SZ as usize];
+            let init = initiator.format_handshake_initiation(&mut dst, FORCE_RESEND);
+            assert!(matches!(init, TunnResult::WriteToNetwork(_)));
+            messages.push(dst.to_vec());
+        }
+        let resp = create_handshake_response(&mut responder, messages.last().unwrap());
+        messages.push(resp);
+
+        messages
+            .iter()
+            .map(|message| *message.last_chunk().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn mac2_without_cookie_is_random_when_obfuscated() {
+        let mut seen = HashSet::from([NO_MAC2]);
+        for mac2 in mac2_of_handshake_messages(true) {
+            assert!(seen.insert(mac2), "mac2 is zero or repeated: {:02x?}", mac2);
+        }
+    }
+
+    #[test]
+    fn mac2_without_cookie_is_zero_when_not_obfuscated() {
+        for mac2 in mac2_of_handshake_messages(false) {
+            assert_eq!(mac2, NO_MAC2);
+        }
+    }
+
+    fn create_two_tuns_with_responder_under_load(is_obfuscated: bool) -> (Tunn, Tunn) {
+        const ALWAYS_UNDER_LOAD: u64 = 0;
+
+        let initiator_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let initiator_public_key = x25519_dalek::PublicKey::from(&initiator_key);
+        let responder_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let responder_public_key = x25519_dalek::PublicKey::from(&responder_key);
+        let rate_limiter = Arc::new(RateLimiter::new(
+            &responder_public_key,
+            ALWAYS_UNDER_LOAD,
+            is_obfuscated,
+        ));
+
+        let initiator = Tunn::new(
+            initiator_key,
+            responder_public_key,
+            None,
+            None,
+            1,
+            None,
+            is_obfuscated,
+        )
+        .unwrap();
+        let responder = Tunn::new(
+            responder_key,
+            initiator_public_key,
+            None,
+            None,
+            2,
+            Some(rate_limiter),
+            is_obfuscated,
+        )
+        .unwrap();
+        (initiator, responder)
+    }
+
+    #[test]
+    fn handshake_under_load_needs_a_cookie() {
+        const INITIATOR_ADDR: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        for is_obfuscated in [false, true] {
+            println!("is obfuscated: {}", is_obfuscated);
+            let (mut initiator, mut responder) =
+                create_two_tuns_with_responder_under_load(is_obfuscated);
+            let mut dst = [0u8; HANDSHAKE_INIT_SZ as usize];
+
+            let init = create_handshake_init(&mut initiator);
+            let reply = responder.decapsulate(Some(INITIATOR_ADDR), &init, &mut dst);
+            let TunnResult::WriteToNetwork(cookie_reply) = reply else {
+                panic!("Expected a cookie reply, got {:?}.", reply);
+            };
+            assert_eq!(cookie_reply.len(), COOKIE_REPLY_SZ as usize);
+            let is_masked = Tunn::parse_incoming_packet(cookie_reply).is_err();
+            assert_eq!(is_masked, is_obfuscated, "wrong masking of a cookie reply");
+
+            let result = initiator.decapsulate(None, cookie_reply, &mut []);
+            assert!(
+                matches!(result, TunnResult::Done),
+                "The initiator rejected the cookie reply: {:?}.",
+                result
+            );
+
+            let mut init = [0u8; HANDSHAKE_INIT_SZ as usize];
+            initiator.format_handshake_initiation(&mut init, FORCE_RESEND);
+            let reply = responder.decapsulate(Some(INITIATOR_ADDR), &init, &mut dst);
+            let TunnResult::WriteToNetwork(response) = reply else {
+                panic!("Expected a handshake response, got {:?}.", reply);
+            };
+            assert_eq!(response.len(), HANDSHAKE_RESP_SZ as usize);
+
+            let keepalive = parse_handshake_resp(&mut initiator, response);
+            parse_keepalive(&mut responder, &keepalive);
+        }
     }
 
     #[test]
