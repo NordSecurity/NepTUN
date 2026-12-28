@@ -55,7 +55,6 @@ use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 use tracing::debug;
 use tun::TunSocket;
 
@@ -1150,7 +1149,7 @@ impl Device {
                 let src_buf =
                     unsafe { &mut *(&mut t.src_buf[..] as *mut [u8] as *mut [MaybeUninit<u8>]) };
                 while let Ok((packet_len, addr)) = udp.recv_from(src_buf) {
-                    let packet = match t.src_buf.get(..packet_len) {
+                    let packet = match t.src_buf.get_mut(..packet_len) {
                         Some(p) => p,
                         None => {tracing::error!("Buffer size different from packet length"); continue;},
                     };
@@ -1162,6 +1161,10 @@ impl Device {
                     // The rate limiter initially checks mac1 and mac2, and optionally asks to send a cookie
                     let parsed_packet = match rate_limiter {
                         Some(rate_limiter) => {
+                            if rate_limiter.unmask(packet).is_err() {
+                                debug!("failed to unmask the packet");
+                                continue;
+                            }
                             match rate_limiter.verify_packet(Some(sock.ip()), packet, &mut t.dst_buf) {
                                 Ok(packet) => packet,
                                 Err(TunnResult::WriteToNetwork(cookie)) => {
@@ -1427,11 +1430,6 @@ impl Device {
     }
 }
 
-fn to_hex(k: impl AsRef<[u8]>) -> String {
-    let hex: String = k.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    hex
-}
-
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 fn process_iface_inline(
     device: &Device,
@@ -1454,11 +1452,6 @@ fn process_iface_inline(
             IfaceReadResult::Fatal => return Action::Exit,
             IfaceReadResult::Skip => continue,
             IfaceReadResult::Packet { payload, peer } => {
-                debug!(
-                    "{} got packet of size {}...",
-                    to_hex(device.key_pair.as_ref().unwrap().1),
-                    payload.len()
-                );
                 if let Some(callback) = &device.config.firewall_process_outbound_callback {
                     if !callback(
                         peer.public_key.as_bytes(),
@@ -2011,11 +2004,12 @@ mod tests {
         );
     }
 
-    fn listening_mock_device() -> (Device, TunSocket) {
+    fn listening_mock_device(is_obfuscated: bool) -> (Device, TunSocket) {
         const DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
         let (mut device, far) = mock_device(1);
         far.set_read_timeout(Some(DELIVERY_TIMEOUT)).unwrap();
+        device.config.is_obfuscated = is_obfuscated;
         device.set_key(x25519::StaticSecret::random_from_rng(OsRng));
         device.open_listen_socket(0).unwrap();
         (device, mock_tun(far))
@@ -2092,17 +2086,20 @@ mod tests {
         const TUNNEL_IP_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
         const TUNNEL_IP_B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
-        let (mut device_a, tun_a) = listening_mock_device();
-        let (mut device_b, tun_b) = listening_mock_device();
-        add_peer(&mut device_a, &device_b, TUNNEL_IP_B);
-        add_peer(&mut device_b, &device_a, TUNNEL_IP_A);
+        for is_obfuscated in [false, true] {
+            println!("is obfuscated: {is_obfuscated}");
+            let (mut device_a, tun_a) = listening_mock_device(is_obfuscated);
+            let (mut device_b, tun_b) = listening_mock_device(is_obfuscated);
+            add_peer(&mut device_a, &device_b, TUNNEL_IP_B);
+            add_peer(&mut device_b, &device_a, TUNNEL_IP_A);
 
-        let _handle_a = start_mock_device(device_a);
-        let _handle_b = start_mock_device(device_b);
+            let _handle_a = start_mock_device(device_a);
+            let _handle_b = start_mock_device(device_b);
 
-        for _ in 0..PACKETS_EACH_WAY {
-            assert_delivered(&tun_a, &tun_b, &random_udp_packet(TUNNEL_IP_A, TUNNEL_IP_B));
-            assert_delivered(&tun_b, &tun_a, &random_udp_packet(TUNNEL_IP_B, TUNNEL_IP_A));
+            for _ in 0..PACKETS_EACH_WAY {
+                assert_delivered(&tun_a, &tun_b, &random_udp_packet(TUNNEL_IP_A, TUNNEL_IP_B));
+                assert_delivered(&tun_b, &tun_a, &random_udp_packet(TUNNEL_IP_B, TUNNEL_IP_A));
+            }
         }
     }
 

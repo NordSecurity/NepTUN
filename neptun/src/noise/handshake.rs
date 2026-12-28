@@ -20,7 +20,6 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::convert::TryInto;
 use std::time::{Duration, SystemTime};
 use subtle::ConstantTimeEq;
-use tracing::debug;
 
 #[cfg(feature = "mock-instant")]
 use mock_instant::thread_local::Instant;
@@ -527,6 +526,10 @@ impl Handshake {
         matches!(self.state, HandshakeState::Expired)
     }
 
+    pub(crate) fn is_obfuscated(&self) -> bool {
+        self.params.sending_obfuscation_key.is_some()
+    }
+
     pub(crate) fn has_cookie(&self) -> bool {
         self.cookies.write_cookie.is_some()
     }
@@ -807,7 +810,6 @@ impl Handshake {
         self.cookies.index = local_index;
         self.cookies.last_mac1 = Some(msg_mac1);
         if let Some(key) = &self.params.sending_obfuscation_key {
-            debug!("Using obfuscation key: {:?}", key);
             mask_header(key, dst)?;
         }
         Ok(dst)

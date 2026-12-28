@@ -389,7 +389,7 @@ impl Tunn {
             Arc::new(RateLimiter::new(
                 &static_public,
                 PEER_HANDSHAKE_RATE_LIMIT,
-                false,
+                self.handshake.is_obfuscated(),
             ))
         });
         self.handshake
@@ -1190,6 +1190,46 @@ mod tests {
 
         mock_instant::thread_local::MockClock::advance(REKEY_TIMEOUT.into());
         update_timer_results_in_handshake(&mut my_tun)
+    }
+
+    #[test]
+    fn handshake_after_private_key_change() {
+        for is_obfuscated in [false, true] {
+            let initiator_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+            let initiator_public_key = x25519_dalek::PublicKey::from(&initiator_key);
+            let old_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+            let new_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+            let new_public_key = x25519_dalek::PublicKey::from(&new_key);
+
+            let mut responder = Tunn::new(
+                old_key,
+                initiator_public_key,
+                None,
+                None,
+                1,
+                None,
+                is_obfuscated,
+            )
+            .unwrap();
+            responder
+                .set_static_private(new_key, new_public_key, None)
+                .unwrap();
+
+            let mut initiator = Tunn::new(
+                initiator_key,
+                new_public_key,
+                None,
+                None,
+                2,
+                None,
+                is_obfuscated,
+            )
+            .unwrap();
+
+            let init = create_handshake_init(&mut initiator);
+            let resp = create_handshake_response(&mut responder, &init);
+            parse_handshake_resp(&mut initiator, &resp);
+        }
     }
 
     #[test_log::test]
