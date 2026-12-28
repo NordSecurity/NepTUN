@@ -1607,6 +1607,9 @@ mod tests {
     use super::*;
     use crate::device::test_protect::RecordingProtect;
     use std::collections::HashSet;
+    use std::os::unix::net::UnixDatagram;
+
+    const MOCK_MTU: usize = 1420;
 
     #[test]
     fn random_listen_port_retries_ipv6_address_in_use() {
@@ -1700,27 +1703,27 @@ mod tests {
         assert_eq!(checked.get(), mtu);
     }
 
-    fn mock_device(n_threads: usize) -> (Device, std::os::unix::net::UnixStream) {
+    fn mock_tun(socket: UnixDatagram) -> TunSocket {
+        use std::os::unix::io::IntoRawFd;
+
+        // TUNGETIFF would reject a socket pair, so off Apple the fd is wrapped
+        // directly.
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        return TunSocket::new_from_fd(socket.into_raw_fd()).unwrap();
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+        return TunSocket::new_mock_from_fd(socket.into_raw_fd());
+    }
+
+    fn mock_device(n_threads: usize) -> (Device, UnixDatagram) {
         mock_device_with_protect(n_threads, Arc::new(MakeExternalNeptunNoop))
     }
 
     fn mock_device_with_protect(
         n_threads: usize,
         protect: Arc<dyn MakeExternalNeptun>,
-    ) -> (Device, std::os::unix::net::UnixStream) {
-        use std::os::unix::io::IntoRawFd;
-        use std::os::unix::net::UnixStream;
-
-        const MOCK_MTU: usize = 1420;
-
+    ) -> (Device, UnixDatagram) {
         // The far end keeps the socket's peer open; `near` backs the TunSocket.
-        // TUNGETIFF would reject a socket pair, so off Apple the fd is wrapped
-        // directly.
-        let (near, far) = UnixStream::pair().unwrap();
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
-        let tun = TunSocket::new_from_fd(near.into_raw_fd()).unwrap();
-        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
-        let tun = TunSocket::new_mock_from_fd(near.into_raw_fd());
+        let (near, far) = UnixDatagram::pair().unwrap();
 
         let config = DeviceConfig {
             n_threads,
@@ -1737,7 +1740,7 @@ mod tests {
         };
 
         (
-            Device::new_with_mock_tun(tun, MOCK_MTU, config).unwrap(),
+            Device::new_with_mock_tun(mock_tun(near), MOCK_MTU, config).unwrap(),
             far,
         )
     }
@@ -1985,6 +1988,101 @@ mod tests {
                 .is_ok(),
             "event loops did not exit"
         );
+    }
+
+    fn listening_mock_device() -> (Device, TunSocket) {
+        const DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let (mut device, far) = mock_device(1);
+        far.set_read_timeout(Some(DELIVERY_TIMEOUT)).unwrap();
+        device.set_key(x25519::StaticSecret::random_from_rng(OsRng));
+        device.open_listen_socket(0).unwrap();
+        (device, mock_tun(far))
+    }
+
+    fn add_peer(device: &mut Device, peer: &Device, peer_tunnel_ip: Ipv4Addr) {
+        let (_, peer_public_key) = peer.key_pair.as_ref().unwrap();
+        let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, peer.listen_port));
+        let allowed_ip = AllowedIP {
+            addr: peer_tunnel_ip.into(),
+            cidr: Ipv4Addr::BITS as u8,
+        };
+        device
+            .update_peer(
+                *peer_public_key,
+                false,
+                false,
+                false,
+                Some(endpoint),
+                &[allowed_ip],
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
+    fn start_mock_device(device: Device) -> DeviceHandle {
+        let n_threads = device.config.n_threads;
+        let device = Arc::new(Lock::new(device));
+        let (threads, sockets_to_close) =
+            DeviceHandle::start_event_loop_threads(n_threads, Arc::clone(&device)).unwrap();
+        DeviceHandle {
+            device,
+            threads,
+            sockets_to_close,
+        }
+    }
+
+    fn random_udp_packet(source: Ipv4Addr, destination: Ipv4Addr) -> Vec<u8> {
+        const TTL: u8 = 64;
+        const SOURCE_PORT: u16 = 5678;
+        const DESTINATION_PORT: u16 = 23;
+        const MAX_PAYLOAD_SIZE: usize =
+            MOCK_MTU - etherparse::Ipv4Header::MIN_LEN - etherparse::UdpHeader::LEN;
+
+        let mut payload = vec![0u8; rand::random_range(0..=MAX_PAYLOAD_SIZE)];
+        OsRng.fill_bytes(&mut payload);
+
+        let header = etherparse::PacketBuilder::ipv4(source.octets(), destination.octets(), TTL)
+            .udp(SOURCE_PORT, DESTINATION_PORT);
+        let mut packet = Vec::with_capacity(header.size(payload.len()));
+        header.write(&mut packet, &payload).unwrap();
+        packet
+    }
+
+    fn assert_delivered(mut from: &TunSocket, to: &TunSocket, packet: &[u8]) {
+        from.write_all(packet).unwrap();
+
+        let mut buffer = [0u8; MAX_PKT_SIZE];
+        let received = to
+            .read(&mut buffer)
+            .unwrap_or_else(|e| panic!("{} byte packet was not delivered: {e:?}", packet.len()));
+        assert!(
+            received == packet,
+            "{} byte packet was changed on the way, received {} bytes",
+            packet.len(),
+            received.len()
+        );
+    }
+
+    #[test]
+    fn two_devices_exchange_traffic_over_udp() {
+        const PACKETS_EACH_WAY: usize = 500;
+        const TUNNEL_IP_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+        const TUNNEL_IP_B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+
+        let (mut device_a, tun_a) = listening_mock_device();
+        let (mut device_b, tun_b) = listening_mock_device();
+        add_peer(&mut device_a, &device_b, TUNNEL_IP_B);
+        add_peer(&mut device_b, &device_a, TUNNEL_IP_A);
+
+        let _handle_a = start_mock_device(device_a);
+        let _handle_b = start_mock_device(device_b);
+
+        for _ in 0..PACKETS_EACH_WAY {
+            assert_delivered(&tun_a, &tun_b, &random_udp_packet(TUNNEL_IP_A, TUNNEL_IP_B));
+            assert_delivered(&tun_b, &tun_a, &random_udp_packet(TUNNEL_IP_B, TUNNEL_IP_A));
+        }
     }
 
     /// The event loop's dup of the socket is the last thing holding the old
