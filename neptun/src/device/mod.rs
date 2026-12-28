@@ -2194,6 +2194,51 @@ mod tests {
         }
     }
 
+    fn change_running_device(handle: &DeviceHandle, change: impl FnOnce(&mut Device)) {
+        handle
+            .device
+            .read()
+            .try_writeable(
+                |device| device.trigger_yield(),
+                |device| {
+                    device.cancel_yield();
+                    change(device)
+                },
+            )
+            .unwrap();
+    }
+
+    #[test_log::test]
+    fn devices_reconnect_after_private_key_change() {
+        const TUNNEL_IP_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+        const TUNNEL_IP_B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+
+        for is_obfuscated in [false, true] {
+            println!("is obfuscated: {is_obfuscated}");
+            let (mut device_a, tun_a) = listening_mock_device(is_obfuscated);
+            let (mut device_b, tun_b) = listening_mock_device(is_obfuscated);
+            let (_, old_public_key_a) = *device_a.key_pair.as_ref().unwrap();
+            add_peer(&mut device_a, &device_b, TUNNEL_IP_B);
+            add_peer(&mut device_b, &device_a, TUNNEL_IP_A);
+
+            let handle_a = start_mock_device(device_a);
+            let handle_b = start_mock_device(device_b);
+            assert_delivered(&tun_a, &tun_b, &random_udp_packet(TUNNEL_IP_A, TUNNEL_IP_B));
+            assert_delivered(&tun_b, &tun_a, &random_udp_packet(TUNNEL_IP_B, TUNNEL_IP_A));
+
+            change_running_device(&handle_a, |device_a| {
+                device_a.set_key(x25519::StaticSecret::random_from_rng(OsRng));
+            });
+            change_running_device(&handle_b, |device_b| {
+                device_b.remove_peer(&old_public_key_a);
+                add_peer(device_b, &handle_a.device.read(), TUNNEL_IP_A);
+            });
+
+            assert_delivered(&tun_a, &tun_b, &random_udp_packet(TUNNEL_IP_A, TUNNEL_IP_B));
+            assert_delivered(&tun_b, &tun_a, &random_udp_packet(TUNNEL_IP_B, TUNNEL_IP_A));
+        }
+    }
+
     /// The event loop's dup of the socket is the last thing holding the old
     /// port, so clearing the event by the wrong descriptor leaves it bound.
     #[test]
