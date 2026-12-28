@@ -88,7 +88,7 @@ const DATA: MessageType = 4;
 
 pub const HANDSHAKE_INIT_SZ: u64 = 148;
 pub const HANDSHAKE_RESP_SZ: u64 = 92;
-const COOKIE_REPLY_SZ: u64 = 64;
+pub const COOKIE_REPLY_SZ: u64 = 64;
 const DATA_OVERHEAD_SZ: u64 = 32;
 
 #[derive(Debug)]
@@ -634,6 +634,10 @@ impl Tunn {
             return Ok(());
         }
 
+        self.unmask_cookie_reply(packet)
+    }
+
+    pub(crate) fn unmask_cookie_reply(&self, packet: &mut [u8]) -> Result<(), WireGuardError> {
         self.rate_limiter.unmask(packet)?;
         self.handshake.unmask_cookie_reply(packet)
     }

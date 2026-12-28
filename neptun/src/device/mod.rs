@@ -34,7 +34,7 @@ mod test_protect;
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::parse_handshake_anon;
 use crate::noise::rate_limiter::RateLimiter;
-use crate::noise::{Packet, Tunn, TunnResult};
+use crate::noise::{Packet, Tunn, TunnResult, COOKIE_REPLY_SZ};
 use crate::serialization::PubKey;
 use crate::x25519;
 use allowed_ips::AllowedIps;
@@ -1158,6 +1158,7 @@ impl Device {
                         Some(s) => s,
                         None => {tracing::warn!("Invalid socket address family"); continue;}
                     };
+
                     // The rate limiter initially checks mac1 and mac2, and optionally asks to send a cookie
                     let parsed_packet = match rate_limiter {
                         Some(rate_limiter) => {
@@ -1165,6 +1166,7 @@ impl Device {
                                 debug!("failed to unmask the packet");
                                 continue;
                             }
+
                             match rate_limiter.verify_packet(Some(sock.ip()), packet, &mut t.dst_buf) {
                                 Ok(packet) => packet,
                                 Err(TunnResult::WriteToNetwork(cookie)) => {
@@ -1173,7 +1175,17 @@ impl Device {
                                     }
                                     continue;
                                 }
-                                Err(_) => continue,
+                                Err(e) => {
+                                    match d.parse_cookie_reply(packet, sock) {
+                                        Some(packet) => packet,
+                                        None => {
+                                            debug!("verify packet failed: {e:?}");
+                                            continue
+                                        }
+                                    }
+
+
+                                }
                             }
                         },
                         None => {
@@ -1428,6 +1440,23 @@ impl Device {
     pub fn iface(&self) -> &TunSocket {
         &self.iface
     }
+
+    fn parse_cookie_reply<'a>(
+        &self,
+        packet: &'a mut [u8],
+        source: SocketAddr,
+    ) -> Option<Packet<'a>> {
+        if !self.config.is_obfuscated || packet.len() != COOKIE_REPLY_SZ as usize {
+            return None;
+        }
+
+        let peer = self
+            .peers
+            .values()
+            .find(|peer| peer.endpoint().addr == Some(source))?;
+        peer.tunnel.lock().unmask_cookie_reply(packet).ok()?;
+        Tunn::parse_incoming_packet(packet).ok()
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
@@ -1617,6 +1646,7 @@ impl Default for IndexLfsr {
 mod tests {
     use super::*;
     use crate::device::test_protect::RecordingProtect;
+    use crate::noise::HANDSHAKE_INIT_SZ;
     use std::collections::HashSet;
     use std::os::unix::net::UnixDatagram;
 
@@ -2100,6 +2130,67 @@ mod tests {
                 assert_delivered(&tun_a, &tun_b, &random_udp_packet(TUNNEL_IP_A, TUNNEL_IP_B));
                 assert_delivered(&tun_b, &tun_a, &random_udp_packet(TUNNEL_IP_B, TUNNEL_IP_A));
             }
+        }
+    }
+
+    fn resend_handshake_until_connected(device: &DeviceHandle, peer: &x25519::PublicKey) {
+        const RETRIES: usize = 40;
+        const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+        const FORCE_RESEND: bool = true;
+
+        for _ in 0..RETRIES {
+            std::thread::sleep(RETRY_INTERVAL);
+
+            let device = device.device.read();
+            let peer = &device.peers[peer];
+            let mut tunnel = peer.tunnel.lock();
+            if tunnel.current_session().is_some() {
+                return;
+            }
+
+            let mut dst = [0u8; HANDSHAKE_INIT_SZ as usize];
+            let TunnResult::WriteToNetwork(init) =
+                tunnel.format_handshake_initiation(&mut dst, FORCE_RESEND)
+            else {
+                panic!("Failed to create a handshake initiation.");
+            };
+            let endpoint = peer.endpoint().addr.unwrap();
+            let udp = device.udp4.as_ref().unwrap();
+            udp.send_to(init, &endpoint.into()).unwrap();
+        }
+        panic!("The devices did not finish the handshake.");
+    }
+
+    #[test_log::test]
+    fn device_under_load_needs_a_cookie() {
+        const ALWAYS_UNDER_LOAD: u64 = 0;
+        const OTHER_PEERS: u8 = 8;
+        const TUNNEL_IP_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+        const TUNNEL_IP_B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+
+        for is_obfuscated in [false, true] {
+            println!("is obfuscated: {is_obfuscated}");
+            let (mut device_a, tun_a) = listening_mock_device(is_obfuscated);
+            let (mut device_b, tun_b) = listening_mock_device(is_obfuscated);
+            let (_, public_key_b) = *device_b.key_pair.as_ref().unwrap();
+            device_b.rate_limiter = Some(Arc::new(RateLimiter::new(
+                &public_key_b,
+                ALWAYS_UNDER_LOAD,
+                is_obfuscated,
+            )));
+            add_peer(&mut device_a, &device_b, TUNNEL_IP_B);
+            add_peer(&mut device_b, &device_a, TUNNEL_IP_A);
+            for i in 0..OTHER_PEERS {
+                let (other_device, _tun) = listening_mock_device(is_obfuscated);
+                add_peer(&mut device_a, &other_device, Ipv4Addr::new(10, 0, 1, i));
+            }
+
+            let handle_a = start_mock_device(device_a);
+            let _handle_b = start_mock_device(device_b);
+
+            resend_handshake_until_connected(&handle_a, &public_key_b);
+            assert_delivered(&tun_a, &tun_b, &random_udp_packet(TUNNEL_IP_A, TUNNEL_IP_B));
+            assert_delivered(&tun_b, &tun_a, &random_udp_packet(TUNNEL_IP_B, TUNNEL_IP_A));
         }
     }
 
