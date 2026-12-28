@@ -236,7 +236,7 @@ mod tests {
         let b_secret_key = StaticSecret::random_from_rng(rand_core::OsRng);
         let b_public_key = PublicKey::from(&b_secret_key);
 
-        let tunnel = Tunn::new(a_secret_key, b_public_key, None, None, 0, None).unwrap();
+        let tunnel = Tunn::new(a_secret_key, b_public_key, None, None, 0, None, false).unwrap();
         let peer = Peer::new(
             tunnel,
             0,
@@ -257,7 +257,7 @@ mod tests {
         let b_secret_key = StaticSecret::random_from_rng(rand_core::OsRng);
         let b_public_key = PublicKey::from(&b_secret_key);
 
-        let tunnel = Tunn::new(a_secret_key, b_public_key, None, None, 0, None).unwrap();
+        let tunnel = Tunn::new(a_secret_key, b_public_key, None, None, 0, None, false).unwrap();
         Peer::new(
             tunnel,
             0,

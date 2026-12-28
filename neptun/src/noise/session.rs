@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::PacketData;
-use crate::noise::errors::WireGuardError;
+use crate::noise::{
+    errors::WireGuardError,
+    obfuscation::{mask_header, ObfuscationKey},
+};
 use parking_lot::Mutex;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +18,7 @@ pub struct Session {
     sender: LessSafeKey,
     sending_key_counter: AtomicUsize,
     receiving_key_counter: Mutex<ReceivingKeyCounterValidator>,
+    obfuscation_key: Option<ObfuscationKey>,
 }
 
 impl std::fmt::Debug for Session {
@@ -162,6 +166,7 @@ impl Session {
         peer_index: u32,
         receiving_key: [u8; 32],
         sending_key: [u8; 32],
+        obfuscation_key: Option<ObfuscationKey>,
     ) -> Result<Session, WireGuardError> {
         Ok(Session {
             receiving_index: local_index,
@@ -176,6 +181,7 @@ impl Session {
             ),
             sending_key_counter: AtomicUsize::new(0),
             receiving_key_counter: Mutex::new(Default::default()),
+            obfuscation_key,
         })
     }
 
@@ -253,9 +259,13 @@ impl Session {
                 })?
         };
 
-        packet_buffer
+        let ret = packet_buffer
             .get_mut(..DATA_OFFSET + n)
-            .ok_or(WireGuardError::InvalidLength)
+            .ok_or(WireGuardError::InvalidLength)?;
+        if let Some(key) = &self.obfuscation_key {
+            mask_header(key, ret)?;
+        }
+        Ok(ret)
     }
 
     /// packet - a data packet we received from the network

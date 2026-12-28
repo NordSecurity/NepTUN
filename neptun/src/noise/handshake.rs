@@ -4,6 +4,7 @@
 
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
 use crate::noise::errors::WireGuardError;
+use crate::noise::obfuscation::{mask_header, ObfuscationKey};
 use crate::noise::session::Session;
 use crate::serialization::PubKey;
 #[cfg(not(feature = "mock-instant"))]
@@ -19,6 +20,7 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::convert::TryInto;
 use std::time::{Duration, SystemTime};
 use subtle::ConstantTimeEq;
+use tracing::debug;
 
 #[cfg(feature = "mock-instant")]
 use mock_instant::thread_local::Instant;
@@ -288,6 +290,8 @@ struct NoiseParams {
     sending_mac1_key: [u8; KEY_LEN],
     /// An optional preshared key
     preshared_key: Option<[u8; KEY_LEN]>,
+    /// TODO
+    sending_obfuscation_key: Option<ObfuscationKey>,
 }
 
 impl std::fmt::Debug for NoiseParams {
@@ -300,6 +304,7 @@ impl std::fmt::Debug for NoiseParams {
             .field("sending_mac1_key", &self.sending_mac1_key)
             // Secret key material: only whether one is set, never its bytes.
             .field("preshared_key", &self.preshared_key.map(|_| "<redacted>"))
+            .field("sending_obfuscation_key", &self.sending_obfuscation_key)
             .finish()
     }
 }
@@ -431,8 +436,16 @@ impl NoiseParams {
         static_public: x25519::PublicKey,
         peer_static_public: x25519::PublicKey,
         preshared_key: Option<[u8; 32]>,
+        is_obfuscated: bool,
     ) -> Result<NoiseParams, WireGuardError> {
         let static_shared = static_private.diffie_hellman(&peer_static_public);
+
+        let sending_obfuscation_key = is_obfuscated.then(|| {
+            b2s_hash(
+                crate::noise::obfuscation::LABEL,
+                peer_static_public.as_bytes(),
+            )
+        });
 
         let initial_sending_mac_key = b2s_hash(LABEL_MAC1, peer_static_public.as_bytes());
 
@@ -443,6 +456,7 @@ impl NoiseParams {
             static_shared,
             sending_mac1_key: initial_sending_mac_key,
             preshared_key,
+            sending_obfuscation_key,
         })
     }
 
@@ -471,12 +485,14 @@ impl Handshake {
         peer_static_public: x25519::PublicKey,
         global_idx: u32,
         preshared_key: Option<[u8; 32]>,
+        is_obfuscated: bool,
     ) -> Result<Handshake, WireGuardError> {
         let params = NoiseParams::new(
             static_private,
             static_public,
             peer_static_public,
             preshared_key,
+            is_obfuscated,
         )?;
 
         Ok(Handshake {
@@ -706,7 +722,13 @@ impl Handshake {
         } else {
             self.state = HandshakeState::None;
         }
-        Session::new(local_index, peer_index, temp3, temp2)
+        Session::new(
+            local_index,
+            peer_index,
+            temp3,
+            temp2,
+            self.params.sending_obfuscation_key,
+        )
     }
 
     pub(super) fn receive_cookie_reply(
@@ -784,6 +806,10 @@ impl Handshake {
 
         self.cookies.index = local_index;
         self.cookies.last_mac1 = Some(msg_mac1);
+        if let Some(key) = &self.params.sending_obfuscation_key {
+            debug!("Using obfuscation key: {:?}", key);
+            mask_header(key, dst)?;
+        }
         Ok(dst)
     }
 
@@ -969,7 +995,16 @@ impl Handshake {
                 .ok_or(WireGuardError::InvalidIndex)?,
         )?;
 
-        Ok((dst, Session::new(local_index, peer_index, temp2, temp3)?))
+        Ok((
+            dst,
+            Session::new(
+                local_index,
+                peer_index,
+                temp2,
+                temp3,
+                self.params.sending_obfuscation_key,
+            )?,
+        ))
     }
 }
 

@@ -160,6 +160,7 @@ fn main() {
         skt_buffer_size,
         inter_thread_channel_size: None,
         max_inter_thread_batched_pkts: None,
+        is_obfuscated: false,
     };
 
     let mut device_handle: DeviceHandle = match DeviceHandle::new(&tun_name, config) {

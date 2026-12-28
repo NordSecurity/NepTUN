@@ -278,6 +278,7 @@ impl WGHandle {
                 skt_buffer_size: None,
                 inter_thread_channel_size: None,
                 max_inter_thread_batched_pkts: None,
+                is_obfuscated: false,
             },
         )
     }
@@ -513,6 +514,7 @@ fn test_wg_start_ipv4_non_connected() {
             skt_buffer_size: None,
             inter_thread_channel_size: None,
             max_inter_thread_batched_pkts: None,
+            is_obfuscated: false,
         },
     );
 
@@ -812,6 +814,7 @@ fn test_wg_start_ipv6_endpoint_not_connected() {
             skt_buffer_size: None,
             inter_thread_channel_size: None,
             max_inter_thread_batched_pkts: None,
+            is_obfuscated: false,
         },
     );
 

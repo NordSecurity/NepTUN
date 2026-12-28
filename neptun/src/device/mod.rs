@@ -55,6 +55,8 @@ use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+use tracing::debug;
 use tun::TunSocket;
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
@@ -271,6 +273,7 @@ pub struct DeviceConfig {
     pub skt_buffer_size: Option<usize>,
     pub inter_thread_channel_size: Option<usize>,
     pub max_inter_thread_batched_pkts: Option<usize>,
+    pub is_obfuscated: bool,
 }
 
 pub struct Device {
@@ -750,6 +753,7 @@ impl Device {
             keepalive,
             next_index,
             None,
+            self.config.is_obfuscated,
         )
         .map_err(|e| {
             tracing::error!("Failed to create state for peer {}", e);
@@ -958,7 +962,11 @@ impl Device {
             return;
         }
 
-        let rate_limiter = Arc::new(RateLimiter::new(&public_key, HANDSHAKE_RATE_LIMIT));
+        let rate_limiter = Arc::new(RateLimiter::new(
+            &public_key,
+            HANDSHAKE_RATE_LIMIT,
+            self.config.is_obfuscated,
+        ));
 
         for peer in self.peers.values_mut() {
             if peer
@@ -1419,6 +1427,11 @@ impl Device {
     }
 }
 
+fn to_hex(k: impl AsRef<[u8]>) -> String {
+    let hex: String = k.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    hex
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 fn process_iface_inline(
     device: &Device,
@@ -1441,6 +1454,11 @@ fn process_iface_inline(
             IfaceReadResult::Fatal => return Action::Exit,
             IfaceReadResult::Skip => continue,
             IfaceReadResult::Packet { payload, peer } => {
+                debug!(
+                    "{} got packet of size {}...",
+                    to_hex(device.key_pair.as_ref().unwrap().1),
+                    payload.len()
+                );
                 if let Some(callback) = &device.config.firewall_process_outbound_callback {
                     if !callback(
                         peer.public_key.as_bytes(),
@@ -1737,6 +1755,7 @@ mod tests {
             skt_buffer_size: None,
             inter_thread_channel_size: None,
             max_inter_thread_batched_pkts: None,
+            is_obfuscated: false,
         };
 
         (
@@ -1902,6 +1921,7 @@ mod tests {
             skt_buffer_size: None,
             inter_thread_channel_size: None,
             max_inter_thread_batched_pkts: None,
+            is_obfuscated: false,
         };
 
         let device_secret = x25519::StaticSecret::random_from_rng(&mut OsRng);
@@ -1942,7 +1962,8 @@ mod tests {
             }
         };
 
-        let mut tunnel = Tunn::new(client_secret, device_public, None, None, 0, None).unwrap();
+        let mut tunnel =
+            Tunn::new(client_secret, device_public, None, None, 0, None, false).unwrap();
         let device_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, listen_port));
 
         let sock_a = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2065,7 +2086,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[test_log::test]
     fn two_devices_exchange_traffic_over_udp() {
         const PACKETS_EACH_WAY: usize = 500;
         const TUNNEL_IP_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);

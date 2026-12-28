@@ -38,6 +38,7 @@ impl WGClient {
                     None,
                     0,
                     None,
+                    false,
                 )
                 .expect("Failed to create client tunnel"),
             )),
