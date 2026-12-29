@@ -92,6 +92,9 @@ pub const HANDSHAKE_RESP_SZ: u64 = 92;
 pub const COOKIE_REPLY_SZ: u64 = 64;
 const DATA_OVERHEAD_SZ: u64 = 32;
 
+/// A cookie reply is never larger than the largest message that can cause it
+const MAX_COOKIE_REPLY_SZ: usize = HANDSHAKE_INIT_SZ as usize;
+
 #[derive(Debug)]
 pub struct HandshakeInit<'a> {
     sender_idx: u32,
@@ -467,11 +470,9 @@ impl Tunn {
             Err(e) => return TunnResult::Err(e),
         };
 
-        let mut cookie = [0u8; COOKIE_REPLY_SZ as usize];
-        let packet = match self
-            .rate_limiter
-            .verify_packet(src_addr, message, &mut cookie)
-        {
+        let mut cookie = [0u8; MAX_COOKIE_REPLY_SZ];
+        let (cookie, _) = cookie.split_at_mut(MAX_COOKIE_REPLY_SZ.min(dst.len()));
+        let packet = match self.rate_limiter.verify_packet(src_addr, message, cookie) {
             Ok(packet) => packet,
             Err(TunnResult::WriteToNetwork(cookie)) => {
                 match dst.get_mut(..cookie.len()) {
@@ -846,6 +847,8 @@ mod tests {
     const MAC2_SIZE: usize = 16;
     const NO_MAC2: [u8; MAC2_SIZE] = [0; MAC2_SIZE];
     const FORCE_RESEND: bool = true;
+    const ALWAYS_UNDER_LOAD: u64 = 0;
+    const INITIATOR_ADDR: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     const BUFFER_SIZE: usize = 2048;
 
     type FirstBytes = [u8; 4];
@@ -1098,8 +1101,6 @@ mod tests {
     }
 
     fn create_two_tuns_with_responder_under_load(obfuscation: Obfuscation) -> (Tunn, Tunn) {
-        const ALWAYS_UNDER_LOAD: u64 = 0;
-
         let initiator_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
         let initiator_public_key = x25519_dalek::PublicKey::from(&initiator_key);
         let responder_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
@@ -1135,8 +1136,6 @@ mod tests {
 
     #[test]
     fn handshake_under_load_needs_a_cookie() {
-        const INITIATOR_ADDR: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-
         for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
             println!("obfuscation: {:?}", obfuscation);
             let (mut initiator, mut responder) =
@@ -1148,8 +1147,7 @@ mod tests {
             let TunnResult::WriteToNetwork(cookie_reply) = reply else {
                 panic!("Expected a cookie reply, got {:?}.", reply);
             };
-            assert_eq!(cookie_reply.len(), COOKIE_REPLY_SZ as usize);
-            let is_masked = Tunn::parse_incoming_packet(cookie_reply).is_err();
+            let is_masked = !cookie_reply.starts_with(&COOKIE_REPLY.to_le_bytes());
             let should_be_masked = obfuscation == Obfuscation::HeaderMask;
             assert_eq!(
                 is_masked, should_be_masked,
@@ -1190,6 +1188,25 @@ mod tests {
         init: usize,
         response: usize,
         keepalive: usize,
+        cookie_reply_to_init: usize,
+        cookie_reply_to_response: usize,
+    }
+
+    fn cookie_reply_size(
+        receiver_key: &x25519::PublicKey,
+        packet: &[u8],
+        mode: Obfuscation,
+    ) -> usize {
+        let rate_limiter = RateLimiter::new(receiver_key, ALWAYS_UNDER_LOAD, mode);
+        let mut packet = packet.to_vec();
+        let message_len = rate_limiter.unmask(&mut packet).unwrap();
+        let mut dst = [0u8; MAX_COOKIE_REPLY_SZ];
+        let result =
+            rate_limiter.verify_packet(Some(INITIATOR_ADDR), &packet[..message_len], &mut dst);
+        let Err(TunnResult::WriteToNetwork(reply)) = result else {
+            panic!("Expected a cookie reply, got {:?}.", result);
+        };
+        reply.len()
     }
 
     fn sizes_of_sent_messages(obfuscation: Obfuscation) -> SentSizes {
@@ -1199,10 +1216,14 @@ mod tests {
         let keepalive = parse_handshake_resp(&mut initiator, &response);
         parse_keepalive(&mut responder, &keepalive);
 
+        let responder_key = initiator.peer_static_public();
+        let initiator_key = responder.peer_static_public();
         SentSizes {
             init: init.len(),
             response: response.len(),
             keepalive: keepalive.len(),
+            cookie_reply_to_init: cookie_reply_size(&responder_key, &init, obfuscation),
+            cookie_reply_to_response: cookie_reply_size(&initiator_key, &response, obfuscation),
         }
     }
 
@@ -1234,6 +1255,15 @@ mod tests {
             };
         assert_random("initiation", 149..=276, |sent| sent.init);
         assert_random("response", 93..=220, |sent| sent.response);
+        assert_random("cookie reply to an initiation", 65..=148, |sent| {
+            sent.cookie_reply_to_init
+        });
+        assert_random("cookie reply to a response", 65..=92, |sent| {
+            sent.cookie_reply_to_response
+        });
+        assert!(sent.iter().all(|sent| {
+            sent.cookie_reply_to_init <= sent.init && sent.cookie_reply_to_response <= sent.response
+        }));
     }
 
     #[test]
@@ -1242,6 +1272,8 @@ mod tests {
         assert_eq!(sent.init, 148);
         assert_eq!(sent.response, 92);
         assert_eq!(sent.keepalive, 32);
+        assert_eq!(sent.cookie_reply_to_init, 64);
+        assert_eq!(sent.cookie_reply_to_response, 64);
     }
 
     #[test]
@@ -1350,6 +1382,23 @@ mod tests {
                     Ok(())
                 },
             );
+        }
+    }
+
+    #[test]
+    fn too_small_buffer_for_a_cookie_reply_is_always_an_error() {
+        for (obfuscation, size) in [
+            (Obfuscation::Off, COOKIE_REPLY_SZ as usize),
+            (Obfuscation::HeaderMask, MAX_COOKIE_REPLY_SZ),
+        ] {
+            let (mut initiator, mut responder) =
+                create_two_tuns_with_responder_under_load(obfuscation);
+            let init = create_handshake_init(&mut initiator);
+            assert_smallest_buffer(size, WireGuardError::DestinationBufferTooSmall, |dst| {
+                let mut init = init.clone();
+                expect_packet(responder.decapsulate(Some(INITIATOR_ADDR), &mut init, dst))?;
+                Ok(())
+            });
         }
     }
 

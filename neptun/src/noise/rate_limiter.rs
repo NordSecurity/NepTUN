@@ -3,7 +3,9 @@
 
 use super::handshake::{b2s_hash, b2s_keyed_mac_16, b2s_keyed_mac_16_2, b2s_mac_24};
 use crate::noise::handshake::{LABEL_COOKIE, LABEL_MAC1};
-use crate::noise::obfuscation::{mask_header, message_len, Obfuscation, ObfuscationKey};
+use crate::noise::obfuscation::{
+    mask_header, max_padding, message_len, pad_and_mask, Obfuscation, ObfuscationKey,
+};
 use crate::noise::{HandshakeInit, HandshakeResponse, Packet, Tunn, TunnResult, WireGuardError};
 
 #[cfg(feature = "mock-instant")]
@@ -150,9 +152,15 @@ impl RateLimiter {
         idx: u32,
         cookie: Cookie,
         mac1: &[u8],
+        request_len: usize,
         dst: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
-        if dst.len() < super::COOKIE_REPLY_SZ as usize {
+        const REPLY_LEN: usize = super::COOKIE_REPLY_SZ as usize;
+
+        // The source address of the request may be fake, so the reply must not be larger than it
+        let max_padding = max_padding(self.receiving_obfuscation_key.as_ref())
+            .min(request_len.saturating_sub(REPLY_LEN));
+        if dst.len() < REPLY_LEN + max_padding {
             return Err(WireGuardError::DestinationBufferTooSmall);
         }
 
@@ -181,11 +189,10 @@ impl RateLimiter {
 
         tag_part.copy_from_slice(&tag);
 
-        let reply = &mut dst[..super::COOKIE_REPLY_SZ as usize];
-        if let Some(key) = &self.receiving_obfuscation_key {
-            mask_header(key, reply)?;
-        }
-        Ok(reply)
+        let Some(key) = &self.receiving_obfuscation_key else {
+            return Ok(&mut dst[..REPLY_LEN]);
+        };
+        pad_and_mask(key, dst, REPLY_LEN, max_padding)
     }
 
     /// Verify the MAC fields on the datagram, and apply rate limiting if needed
@@ -231,7 +238,7 @@ impl RateLimiter {
                     .into()
                 {
                     let cookie_packet = self
-                        .format_cookie_reply(sender_idx, cookie, mac1, dst)
+                        .format_cookie_reply(sender_idx, cookie, mac1, src.len(), dst)
                         .map_err(TunnResult::Err)?;
                     return Err(TunnResult::WriteToNetwork(cookie_packet));
                 }
