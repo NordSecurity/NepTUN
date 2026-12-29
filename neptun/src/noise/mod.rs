@@ -820,11 +820,14 @@ mod tests {
 
     use super::*;
     use rand_core::{OsRng, RngCore};
-    use std::collections::HashSet;
+    use std::cmp::Reverse;
+    use std::collections::{HashMap, HashSet};
 
     const MAC2_SIZE: usize = 16;
     const NO_MAC2: [u8; MAC2_SIZE] = [0; MAC2_SIZE];
     const FORCE_RESEND: bool = true;
+
+    type FirstBytes = [u8; 4];
 
     fn create_two_tuns(obfuscation: Obfuscation) -> (Tunn, Tunn) {
         let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
@@ -1424,14 +1427,68 @@ mod tests {
         assert_eq!(sent_packet, received_packet);
     }
 
+    fn print_first_bytes_histogram(obfuscation: Obfuscation, packets: &[FirstBytes]) {
+        const MOST_COMMON: usize = 5;
+        const BUCKETS: usize = 16;
+        const BUCKET_SIZE: usize = 256 / BUCKETS;
+
+        let mut counts = HashMap::new();
+        for first_bytes in packets {
+            *counts.entry(first_bytes).or_insert(0) += 1;
+        }
+        let mut counts: Vec<(_, usize)> = counts.into_iter().collect();
+        counts.sort_by_key(|(_, count)| Reverse(*count));
+
+        println!("\nObfuscation: {:?}", obfuscation);
+        println!(
+            "{} packets, {} different values",
+            packets.len(),
+            counts.len()
+        );
+        println!("\nMost common first 4 bytes:");
+        for (first_bytes, count) in counts.iter().take(MOST_COMMON) {
+            println!("  {:02x?} {:>6}", first_bytes, count);
+        }
+
+        println!("\nPackets by value of each byte:");
+        println!("  value   byte 0  byte 1  byte 2  byte 3");
+        for bucket in 0..BUCKETS {
+            let first = bucket * BUCKET_SIZE;
+            print!("  {:02x}-{:02x}", first, first + BUCKET_SIZE - 1);
+            for position in 0..std::mem::size_of::<FirstBytes>() {
+                let count = packets
+                    .iter()
+                    .filter(|bytes| usize::from(bytes[position]) / BUCKET_SIZE == bucket)
+                    .count();
+                print!("  {:>6}", count);
+            }
+            println!();
+        }
+    }
+
     #[test]
     fn bidirectional_random_traffic() {
-        const TRAFFIC_SIZE: usize = 1024 * 1024;
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+            let packets = exchange_random_traffic(obfuscation);
+            print_first_bytes_histogram(obfuscation, &packets);
+        }
+    }
+
+    fn exchange_random_traffic(obfuscation: Obfuscation) -> Vec<FirstBytes> {
+        const TRAFFIC_SIZE: usize = 10 * 1024 * 1024;
         const TUNNEL_MTU: usize = 1420;
         const MAX_PAYLOAD_SIZE: usize =
             TUNNEL_MTU - IPV4_MIN_HEADER_SIZE - etherparse::UdpHeader::LEN;
 
-        let (mut initiator, mut responder) = create_two_tuns_and_handshake(Obfuscation::HeaderMask);
+        let (mut initiator, mut responder) = create_two_tuns(obfuscation);
+        let init = create_handshake_init(&mut initiator);
+        let resp = create_handshake_response(&mut responder, &init);
+        let keepalive = parse_handshake_resp(&mut initiator, &resp);
+        parse_keepalive(&mut responder, &keepalive);
+        let mut first_bytes: Vec<FirstBytes> = [init, resp, keepalive]
+            .iter()
+            .map(|packet| *packet.first_chunk().unwrap())
+            .collect();
 
         let mut sent_by_initiator = vec![0u8; TRAFFIC_SIZE];
         let mut sent_by_responder = vec![0u8; TRAFFIC_SIZE];
@@ -1452,6 +1509,10 @@ mod tests {
                 .get(i)
                 .map(|payload| encapsulate_payload(&mut responder, payload));
 
+            for datagram in to_responder.iter().chain(&to_initiator) {
+                first_bytes.push(*datagram.first_chunk().unwrap());
+            }
+
             if let Some(datagram) = to_responder {
                 received_by_responder.extend(decapsulate_payload(&mut responder, &datagram));
             }
@@ -1468,6 +1529,7 @@ mod tests {
             received_by_initiator == sent_by_responder,
             "Initiator received different traffic than the responder sent."
         );
+        first_bytes
     }
 
     #[test]
