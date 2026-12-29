@@ -1662,9 +1662,9 @@ mod tests {
     const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
     const UDP_TEST_CASES: [(Obfuscation, IpAddr); 4] = [
         (Obfuscation::Off, LOOPBACK_V4),
-        (Obfuscation::HeaderMask, LOOPBACK_V4),
+        (Obfuscation::HeaderMaskAndPadding, LOOPBACK_V4),
         (Obfuscation::Off, LOOPBACK_V6),
-        (Obfuscation::HeaderMask, LOOPBACK_V6),
+        (Obfuscation::HeaderMaskAndPadding, LOOPBACK_V6),
     ];
 
     #[test]

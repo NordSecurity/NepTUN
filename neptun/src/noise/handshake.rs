@@ -1088,7 +1088,7 @@ mod tests {
         const MAC2_SIZE: usize = 16;
         const COOKIE: [u8; 16] = [0x42; 16];
 
-        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMaskAndPadding] {
             let private_key = x25519::StaticSecret::random_from_rng(OsRng);
             let public_key = x25519::PublicKey::from(&private_key);
             let peer_private_key = x25519::StaticSecret::random_from_rng(OsRng);

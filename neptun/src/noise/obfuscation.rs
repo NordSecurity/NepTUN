@@ -21,14 +21,14 @@ pub type ObfuscationKey = [u8; 32];
 pub enum Obfuscation {
     #[default]
     Off,
-    HeaderMask,
+    HeaderMaskAndPadding,
 }
 
 impl Obfuscation {
     pub(crate) fn key(self, public_key: &x25519::PublicKey) -> Option<ObfuscationKey> {
         match self {
             Obfuscation::Off => None,
-            Obfuscation::HeaderMask => Some(b2s_hash(LABEL, public_key.as_bytes())),
+            Obfuscation::HeaderMaskAndPadding => Some(b2s_hash(LABEL, public_key.as_bytes())),
         }
     }
 }
@@ -119,7 +119,9 @@ mod tests {
 
         let mut public_key = [0u8; 32];
         hex::decode_to_slice(PUBLIC_KEY, &mut public_key).unwrap();
-        let key = Obfuscation::HeaderMask.key(&public_key.into()).unwrap();
+        let key = Obfuscation::HeaderMaskAndPadding
+            .key(&public_key.into())
+            .unwrap();
         assert_eq!(hex::encode(key), KEY);
 
         let mut packet = hex::decode(PACKET).unwrap();

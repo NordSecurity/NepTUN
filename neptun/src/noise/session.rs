@@ -401,7 +401,7 @@ mod tests {
         const KEY_A: [u8; 32] = [1; 32];
         const KEY_B: [u8; 32] = [2; 32];
 
-        let key = Obfuscation::HeaderMask.key(&[3; 32].into());
+        let key = Obfuscation::HeaderMaskAndPadding.key(&[3; 32].into());
         let sender = Session::new(INDEX_A, INDEX_B, KEY_A, KEY_B, key).unwrap();
         let receiver = Session::new(INDEX_B, INDEX_A, KEY_B, KEY_A, key).unwrap();
 

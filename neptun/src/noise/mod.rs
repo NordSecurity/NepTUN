@@ -1042,7 +1042,7 @@ mod tests {
 
     #[test]
     fn full_obfuscated_handshake() {
-        let (mut my_tun, mut their_tun) = create_two_tuns(Obfuscation::HeaderMask);
+        let (mut my_tun, mut their_tun) = create_two_tuns(Obfuscation::HeaderMaskAndPadding);
         let init = create_handshake_init(&mut my_tun);
         let resp = create_handshake_response(&mut their_tun, &init);
 
@@ -1088,7 +1088,7 @@ mod tests {
     #[test]
     fn mac2_without_cookie_is_random_when_obfuscated() {
         let mut seen = HashSet::from([NO_MAC2]);
-        for mac2 in mac2_of_handshake_messages(Obfuscation::HeaderMask) {
+        for mac2 in mac2_of_handshake_messages(Obfuscation::HeaderMaskAndPadding) {
             assert!(seen.insert(mac2), "mac2 is zero or repeated: {:02x?}", mac2);
         }
     }
@@ -1136,7 +1136,7 @@ mod tests {
 
     #[test]
     fn handshake_under_load_needs_a_cookie() {
-        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMaskAndPadding] {
             println!("obfuscation: {:?}", obfuscation);
             let (mut initiator, mut responder) =
                 create_two_tuns_with_responder_under_load(obfuscation);
@@ -1148,7 +1148,7 @@ mod tests {
                 panic!("Expected a cookie reply, got {:?}.", reply);
             };
             let is_masked = !cookie_reply.starts_with(&COOKIE_REPLY.to_le_bytes());
-            let should_be_masked = obfuscation == Obfuscation::HeaderMask;
+            let should_be_masked = obfuscation == Obfuscation::HeaderMaskAndPadding;
             assert_eq!(
                 is_masked, should_be_masked,
                 "wrong masking of a cookie reply"
@@ -1233,7 +1233,7 @@ mod tests {
         const MIN_DIFFERENT_SIZES: usize = 20;
 
         let sent: Vec<SentSizes> = (0..HANDSHAKES)
-            .map(|_| sizes_of_sent_messages(Obfuscation::HeaderMask))
+            .map(|_| sizes_of_sent_messages(Obfuscation::HeaderMaskAndPadding))
             .collect();
 
         let assert_random =
@@ -1279,7 +1279,7 @@ mod tests {
 
     #[test]
     fn byte_counters_do_not_include_padding() {
-        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMaskAndPadding] {
             let (initiator, responder) = create_two_tuns_and_handshake(obfuscation);
             let (_, initiator_tx, initiator_rx, ..) = initiator.stats();
             let (_, responder_tx, responder_rx, ..) = responder.stats();
@@ -1303,7 +1303,7 @@ mod tests {
     #[test]
     fn handshake_messages_with_any_padding_are_accepted() {
         for padding_len in [0, 1, 15, 16, MAX_PADDING, MAX_PADDING + 1, 1000] {
-            let (mut initiator, mut responder) = create_two_tuns(Obfuscation::HeaderMask);
+            let (mut initiator, mut responder) = create_two_tuns(Obfuscation::HeaderMaskAndPadding);
             let init = create_handshake_init(&mut initiator);
             let init = change_padding(&responder, &init, padding_len);
             let response = create_handshake_response(&mut responder, &init);
@@ -1340,7 +1340,7 @@ mod tests {
     fn too_small_buffer_is_always_an_error_and_changes_nothing() {
         for (obfuscation, padding) in [
             (Obfuscation::Off, 0),
-            (Obfuscation::HeaderMask, MAX_PADDING),
+            (Obfuscation::HeaderMaskAndPadding, MAX_PADDING),
         ] {
             let (mut initiator, mut responder) = create_two_tuns(obfuscation);
             let ip_packet = create_ipv4_udp_packet();
@@ -1390,7 +1390,7 @@ mod tests {
     fn too_small_buffer_for_a_cookie_reply_is_always_an_error() {
         for (obfuscation, size) in [
             (Obfuscation::Off, COOKIE_REPLY_SZ as usize),
-            (Obfuscation::HeaderMask, MAX_COOKIE_REPLY_SZ),
+            (Obfuscation::HeaderMaskAndPadding, MAX_COOKIE_REPLY_SZ),
         ] {
             let (mut initiator, mut responder) =
                 create_two_tuns_with_responder_under_load(obfuscation);
@@ -1408,7 +1408,7 @@ mod tests {
     fn keepalives_are_not_answered() {
         const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 
-        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMaskAndPadding] {
             let (mut sender, mut receiver) = create_two_tuns_and_handshake(obfuscation);
             let mut dst = [0u8; BUFFER_SIZE];
 
@@ -1614,7 +1614,7 @@ mod tests {
 
     #[test]
     fn handshake_after_private_key_change() {
-        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMaskAndPadding] {
             let initiator_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
             let initiator_public_key = x25519_dalek::PublicKey::from(&initiator_key);
             let old_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
@@ -1654,7 +1654,7 @@ mod tests {
 
     #[test_log::test]
     fn one_ip_packet() {
-        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMaskAndPadding] {
             let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake(obfuscation);
             let mut my_dst = [0u8; 1024];
             let mut their_dst = [0u8; 1024];
@@ -1747,7 +1747,7 @@ mod tests {
 
     #[test]
     fn bidirectional_random_traffic() {
-        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMaskAndPadding] {
             let packets = exchange_random_traffic(obfuscation);
             print_first_bytes_histogram(obfuscation, &packets);
         }
