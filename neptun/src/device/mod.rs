@@ -362,6 +362,7 @@ impl DeviceHandle {
     }
 
     pub fn new_with_tun(tun: TunSocket, config: DeviceConfig) -> Result<DeviceHandle, Error> {
+        tracing::info!("Obfuscation: {:?}", config.obfuscation);
         let n_threads = config.n_threads;
         let mut wg_interface = Device::new_with_tun(tun, config)?;
         wg_interface.open_listen_socket(0)?; // Start listening on a random port
