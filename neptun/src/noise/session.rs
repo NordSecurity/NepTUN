@@ -5,7 +5,7 @@
 use super::PacketData;
 use crate::noise::{
     errors::WireGuardError,
-    obfuscation::{mask_header, ObfuscationKey},
+    obfuscation::{mask_header, max_padding, random_padding_len, ObfuscationKey},
 };
 use parking_lot::Mutex;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
@@ -215,11 +215,16 @@ impl Session {
         payload_len: usize,
         packet_buffer: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
-        if packet_buffer.len() < payload_len + super::DATA_OVERHEAD_SZ as usize {
+        let max_padding = match payload_len {
+            0 => max_padding(self.obfuscation_key.as_ref()),
+            _ => 0,
+        };
+        let required_len = message_data_len(payload_len + max_padding);
+        if packet_buffer.len() < required_len {
             tracing::warn!(
                 "Destination packet is too small: {} < {}",
                 packet_buffer.len(),
-                payload_len + super::DATA_OVERHEAD_SZ as usize
+                required_len
             );
             return Err(WireGuardError::IncorrectPacketLength);
         }
@@ -234,6 +239,11 @@ impl Session {
         receiver_index.copy_from_slice(&self.sending_index.to_le_bytes());
         counter.copy_from_slice(&sending_key_counter.to_le_bytes());
 
+        let padded_len = payload_len + random_padding_len(max_padding);
+        data.get_mut(payload_len..padded_len)
+            .ok_or(WireGuardError::InvalidLength)?
+            .fill(KEEPALIVE_PADDING);
+
         // TODO: spec requires padding to 16 bytes, but actually works fine without it
         let n = {
             let mut nonce = [0u8; 12];
@@ -245,15 +255,15 @@ impl Session {
                 .seal_in_place_separate_tag(
                     Nonce::assume_unique_for_key(nonce),
                     Aad::from(&[]),
-                    data.get_mut(..payload_len)
+                    data.get_mut(..padded_len)
                         .ok_or(WireGuardError::InvalidLength)?,
                 )
                 .map(|tag| {
                     #[allow(clippy::indexing_slicing)]
                     {
-                        data[payload_len..payload_len + AEAD_SIZE].copy_from_slice(tag.as_ref());
+                        data[padded_len..padded_len + AEAD_SIZE].copy_from_slice(tag.as_ref());
                     }
-                    payload_len + AEAD_SIZE
+                    padded_len + AEAD_SIZE
                 })
                 .map_err(|e| {
                     tracing::error!("Failed to encrypt a packet {}", e);
@@ -370,7 +380,7 @@ impl Session {
 }
 
 #[inline(always)]
-pub fn message_data_len(plain_text_len: usize) -> usize {
+pub const fn message_data_len(plain_text_len: usize) -> usize {
     // See:
     // https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireguard/messages.h?h=v6.1#n112
     plain_text_len + AEAD_SIZE + DATA_OFFSET
@@ -379,6 +389,38 @@ pub fn message_data_len(plain_text_len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::noise::obfuscation::{Obfuscation, MAX_PADDING};
+    use crate::noise::{Packet, Tunn};
+
+    #[test]
+    fn keepalive_padding_is_zeroed() {
+        const KEEPALIVES: usize = 100;
+        const DIRTY: u8 = 0xaa;
+        const INDEX_A: u32 = 1;
+        const INDEX_B: u32 = 2;
+        const KEY_A: [u8; 32] = [1; 32];
+        const KEY_B: [u8; 32] = [2; 32];
+
+        let key = Obfuscation::HeaderMask.key(&[3; 32].into());
+        let sender = Session::new(INDEX_A, INDEX_B, KEY_A, KEY_B, key).unwrap();
+        let receiver = Session::new(INDEX_B, INDEX_A, KEY_B, KEY_A, key).unwrap();
+
+        for _ in 0..KEEPALIVES {
+            let mut buffer = [DIRTY; message_data_len(MAX_PADDING)];
+            let packet = sender.format_packet_data(0, &mut buffer).unwrap();
+            let padding_len = packet.len() - message_data_len(0);
+            mask_header(&key.unwrap(), packet).unwrap();
+            let Packet::PacketData(data) = Tunn::parse_incoming_packet(packet).unwrap() else {
+                panic!("Expected a data packet.");
+            };
+
+            let mut decrypted = [DIRTY; message_data_len(MAX_PADDING)];
+            let payload = receiver.receive_packet_data(data, &mut decrypted).unwrap();
+            assert!(payload.is_empty());
+            assert_eq!(decrypted[..padding_len], [0; MAX_PADDING][..padding_len]);
+        }
+    }
+
     #[test]
     fn test_replay_counter() {
         let mut c: ReceivingKeyCounterValidator = Default::default();

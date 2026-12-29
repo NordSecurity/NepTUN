@@ -1255,6 +1255,7 @@ mod tests {
             };
         assert_random("initiation", 149..=276, |sent| sent.init);
         assert_random("response", 93..=220, |sent| sent.response);
+        assert_random("keepalive", 33..=160, |sent| sent.keepalive);
         assert_random("cookie reply to an initiation", 65..=148, |sent| {
             sent.cookie_reply_to_init
         });
@@ -1375,7 +1376,7 @@ mod tests {
             );
 
             assert_smallest_buffer(
-                message_data_len(0),
+                message_data_len(padding),
                 WireGuardError::IncorrectPacketLength,
                 |dst| {
                     expect_packet(initiator.encapsulate(&[], dst))?;
@@ -1399,6 +1400,26 @@ mod tests {
                 expect_packet(responder.decapsulate(Some(INITIATOR_ADDR), &mut init, dst))?;
                 Ok(())
             });
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn keepalives_are_not_answered() {
+        const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+            let (mut sender, mut receiver) = create_two_tuns_and_handshake(obfuscation);
+            let mut dst = [0u8; BUFFER_SIZE];
+
+            for _ in 0..3 {
+                MockClock::advance(KEEPALIVE_INTERVAL);
+                assert!(matches!(sender.update_timers(&mut dst), TunnResult::Done));
+                assert!(matches!(receiver.update_timers(&mut dst), TunnResult::Done));
+
+                let keepalive = expect_packet(sender.encapsulate(&[], &mut dst)).unwrap();
+                parse_keepalive(&mut receiver, &keepalive);
+            }
         }
     }
 
