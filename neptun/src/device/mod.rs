@@ -1648,9 +1648,18 @@ mod tests {
     use crate::device::test_protect::RecordingProtect;
     use crate::noise::HANDSHAKE_INIT_SZ;
     use std::collections::HashSet;
+    use std::net::IpAddr;
     use std::os::unix::net::UnixDatagram;
 
     const MOCK_MTU: usize = 1420;
+    const LOOPBACK_V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    const UDP_TEST_CASES: [(bool, IpAddr); 4] = [
+        (false, LOOPBACK_V4),
+        (true, LOOPBACK_V4),
+        (false, LOOPBACK_V6),
+        (true, LOOPBACK_V6),
+    ];
 
     #[test]
     fn random_listen_port_retries_ipv6_address_in_use() {
@@ -2045,9 +2054,9 @@ mod tests {
         (device, mock_tun(far))
     }
 
-    fn add_peer(device: &mut Device, peer: &Device, peer_tunnel_ip: Ipv4Addr) {
+    fn add_peer(device: &mut Device, peer: &Device, peer_ip: IpAddr, peer_tunnel_ip: Ipv4Addr) {
         let (_, peer_public_key) = peer.key_pair.as_ref().unwrap();
-        let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, peer.listen_port));
+        let endpoint = SocketAddr::new(peer_ip, peer.listen_port);
         let allowed_ip = AllowedIP {
             addr: peer_tunnel_ip.into(),
             cidr: Ipv4Addr::BITS as u8,
@@ -2116,12 +2125,12 @@ mod tests {
         const TUNNEL_IP_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
         const TUNNEL_IP_B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
-        for is_obfuscated in [false, true] {
-            println!("is obfuscated: {is_obfuscated}");
+        for (is_obfuscated, loopback) in UDP_TEST_CASES {
+            println!("is obfuscated: {is_obfuscated}, loopback: {loopback}");
             let (mut device_a, tun_a) = listening_mock_device(is_obfuscated);
             let (mut device_b, tun_b) = listening_mock_device(is_obfuscated);
-            add_peer(&mut device_a, &device_b, TUNNEL_IP_B);
-            add_peer(&mut device_b, &device_a, TUNNEL_IP_A);
+            add_peer(&mut device_a, &device_b, loopback, TUNNEL_IP_B);
+            add_peer(&mut device_b, &device_a, loopback, TUNNEL_IP_A);
 
             let _handle_a = start_mock_device(device_a);
             let _handle_b = start_mock_device(device_b);
@@ -2155,8 +2164,11 @@ mod tests {
                 panic!("Failed to create a handshake initiation.");
             };
             let endpoint = peer.endpoint().addr.unwrap();
-            let udp = device.udp4.as_ref().unwrap();
-            udp.send_to(init, &endpoint.into()).unwrap();
+            let udp = match endpoint {
+                SocketAddr::V4(_) => device.udp4.as_ref(),
+                SocketAddr::V6(_) => device.udp6.as_ref(),
+            };
+            udp.unwrap().send_to(init, &endpoint.into()).unwrap();
         }
         panic!("The devices did not finish the handshake.");
     }
@@ -2168,8 +2180,8 @@ mod tests {
         const TUNNEL_IP_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
         const TUNNEL_IP_B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
-        for is_obfuscated in [false, true] {
-            println!("is obfuscated: {is_obfuscated}");
+        for (is_obfuscated, loopback) in UDP_TEST_CASES {
+            println!("is obfuscated: {is_obfuscated}, loopback: {loopback}");
             let (mut device_a, tun_a) = listening_mock_device(is_obfuscated);
             let (mut device_b, tun_b) = listening_mock_device(is_obfuscated);
             let (_, public_key_b) = *device_b.key_pair.as_ref().unwrap();
@@ -2178,11 +2190,16 @@ mod tests {
                 ALWAYS_UNDER_LOAD,
                 is_obfuscated,
             )));
-            add_peer(&mut device_a, &device_b, TUNNEL_IP_B);
-            add_peer(&mut device_b, &device_a, TUNNEL_IP_A);
+            add_peer(&mut device_a, &device_b, loopback, TUNNEL_IP_B);
+            add_peer(&mut device_b, &device_a, loopback, TUNNEL_IP_A);
             for i in 0..OTHER_PEERS {
                 let (other_device, _tun) = listening_mock_device(is_obfuscated);
-                add_peer(&mut device_a, &other_device, Ipv4Addr::new(10, 0, 1, i));
+                add_peer(
+                    &mut device_a,
+                    &other_device,
+                    loopback,
+                    Ipv4Addr::new(10, 0, 1, i),
+                );
             }
 
             let handle_a = start_mock_device(device_a);
@@ -2213,13 +2230,13 @@ mod tests {
         const TUNNEL_IP_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
         const TUNNEL_IP_B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
-        for is_obfuscated in [false, true] {
-            println!("is obfuscated: {is_obfuscated}");
+        for (is_obfuscated, loopback) in UDP_TEST_CASES {
+            println!("is obfuscated: {is_obfuscated}, loopback: {loopback}");
             let (mut device_a, tun_a) = listening_mock_device(is_obfuscated);
             let (mut device_b, tun_b) = listening_mock_device(is_obfuscated);
             let (_, old_public_key_a) = *device_a.key_pair.as_ref().unwrap();
-            add_peer(&mut device_a, &device_b, TUNNEL_IP_B);
-            add_peer(&mut device_b, &device_a, TUNNEL_IP_A);
+            add_peer(&mut device_a, &device_b, loopback, TUNNEL_IP_B);
+            add_peer(&mut device_b, &device_a, loopback, TUNNEL_IP_A);
 
             let handle_a = start_mock_device(device_a);
             let handle_b = start_mock_device(device_b);
@@ -2231,7 +2248,7 @@ mod tests {
             });
             change_running_device(&handle_b, |device_b| {
                 device_b.remove_peer(&old_public_key_a);
-                add_peer(device_b, &handle_a.device.read(), TUNNEL_IP_A);
+                add_peer(device_b, &handle_a.device.read(), loopback, TUNNEL_IP_A);
             });
 
             assert_delivered(&tun_a, &tun_b, &random_udp_packet(TUNNEL_IP_A, TUNNEL_IP_B));
