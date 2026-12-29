@@ -1653,7 +1653,6 @@ impl Default for IndexLfsr {
 mod tests {
     use super::*;
     use crate::device::test_protect::RecordingProtect;
-    use crate::noise::HANDSHAKE_INIT_SZ;
     use std::collections::HashSet;
     use std::net::IpAddr;
     use std::os::unix::net::UnixDatagram;
@@ -2172,7 +2171,7 @@ mod tests {
                 return;
             }
 
-            let mut dst = [0u8; HANDSHAKE_INIT_SZ as usize];
+            let mut dst = [0u8; MAX_PKT_SIZE];
             let TunnResult::WriteToNetwork(init) =
                 tunnel.format_handshake_initiation(&mut dst, FORCE_RESEND)
             else {

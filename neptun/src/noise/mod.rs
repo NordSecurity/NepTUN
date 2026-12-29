@@ -416,7 +416,8 @@ impl Tunn {
     ///
     /// # Panics
     /// Panics if dst buffer is too small.
-    /// Size of dst should be at least src.len() + 32, and no less than 148 bytes.
+    /// Size of dst should be at least src.len() + 32, and no less than 148 bytes, or 276 bytes
+    /// when obfuscation is on.
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
         match dst.get_mut(DATA_OFFSET..src.len() + DATA_OFFSET) {
             Some(d) => d.copy_from_slice(src),
@@ -840,10 +841,12 @@ mod tests {
     use rand_core::{OsRng, RngCore};
     use std::cmp::Reverse;
     use std::collections::{HashMap, HashSet};
+    use std::ops::RangeInclusive;
 
     const MAC2_SIZE: usize = 16;
     const NO_MAC2: [u8; MAC2_SIZE] = [0; MAC2_SIZE];
     const FORCE_RESEND: bool = true;
+    const BUFFER_SIZE: usize = 2048;
 
     type FirstBytes = [u8; 4];
 
@@ -1060,14 +1063,18 @@ mod tests {
 
         let (mut initiator, mut responder) = create_two_tuns(obfuscation);
         let mut messages = Vec::new();
+        let mut last_init = Vec::new();
         for _ in 0..INITIATIONS {
-            let mut dst = [0u8; HANDSHAKE_INIT_SZ as usize];
+            let mut dst = [0u8; BUFFER_SIZE];
             let init = initiator.format_handshake_initiation(&mut dst, FORCE_RESEND);
-            assert!(matches!(init, TunnResult::WriteToNetwork(_)));
-            messages.push(dst.to_vec());
+            let TunnResult::WriteToNetwork(init) = init else {
+                panic!("Expected a handshake initiation, got {:?}.", init);
+            };
+            messages.push(unmask_message(&responder, init));
+            last_init = init.to_vec();
         }
-        let resp = create_handshake_response(&mut responder, messages.last().unwrap());
-        messages.push(resp);
+        let resp = create_handshake_response(&mut responder, &last_init);
+        messages.push(unmask_message(&initiator, &resp));
 
         messages
             .iter()
@@ -1134,7 +1141,7 @@ mod tests {
             println!("obfuscation: {:?}", obfuscation);
             let (mut initiator, mut responder) =
                 create_two_tuns_with_responder_under_load(obfuscation);
-            let mut dst = [0u8; HANDSHAKE_INIT_SZ as usize];
+            let mut dst = [0u8; BUFFER_SIZE];
 
             let mut init = create_handshake_init(&mut initiator);
             let reply = responder.decapsulate(Some(INITIATOR_ADDR), &mut init, &mut dst);
@@ -1156,13 +1163,18 @@ mod tests {
                 result
             );
 
-            let mut init = [0u8; HANDSHAKE_INIT_SZ as usize];
-            initiator.format_handshake_initiation(&mut init, FORCE_RESEND);
-            let reply = responder.decapsulate(Some(INITIATOR_ADDR), &mut init, &mut dst);
+            let mut init = [0u8; BUFFER_SIZE];
+            let TunnResult::WriteToNetwork(init) =
+                initiator.format_handshake_initiation(&mut init, FORCE_RESEND)
+            else {
+                panic!("Expected a handshake initiation.");
+            };
+            let reply = responder.decapsulate(Some(INITIATOR_ADDR), init, &mut dst);
             let TunnResult::WriteToNetwork(response) = reply else {
                 panic!("Expected a handshake response, got {:?}.", reply);
             };
-            assert_eq!(response.len(), HANDSHAKE_RESP_SZ as usize);
+            let response_message = unmask_message(&initiator, response);
+            assert_eq!(response_message.len(), HANDSHAKE_RESP_SZ as usize);
 
             let keepalive = parse_handshake_resp(&mut initiator, response);
             parse_keepalive(&mut responder, &keepalive);
@@ -1172,6 +1184,64 @@ mod tests {
             assert_eq!(responder_tx, COOKIE_REPLY_SZ + HANDSHAKE_RESP_SZ);
             assert_eq!(responder_tx, initiator_rx);
         }
+    }
+
+    struct SentSizes {
+        init: usize,
+        response: usize,
+        keepalive: usize,
+    }
+
+    fn sizes_of_sent_messages(obfuscation: Obfuscation) -> SentSizes {
+        let (mut initiator, mut responder) = create_two_tuns(obfuscation);
+        let init = create_handshake_init(&mut initiator);
+        let response = create_handshake_response(&mut responder, &init);
+        let keepalive = parse_handshake_resp(&mut initiator, &response);
+        parse_keepalive(&mut responder, &keepalive);
+
+        SentSizes {
+            init: init.len(),
+            response: response.len(),
+            keepalive: keepalive.len(),
+        }
+    }
+
+    #[test]
+    fn message_sizes_are_random_when_obfuscated() {
+        const HANDSHAKES: usize = 200;
+        const MIN_DIFFERENT_SIZES: usize = 20;
+
+        let sent: Vec<SentSizes> = (0..HANDSHAKES)
+            .map(|_| sizes_of_sent_messages(Obfuscation::HeaderMask))
+            .collect();
+
+        let assert_random =
+            |name: &str, range: RangeInclusive<usize>, size: fn(&SentSizes) -> usize| {
+                let sizes: HashSet<usize> = sent.iter().map(size).collect();
+                assert!(
+                    sizes.iter().all(|size| range.contains(size)),
+                    "{} sizes are not in {:?}: {:?}",
+                    name,
+                    range,
+                    sizes
+                );
+                assert!(
+                    sizes.len() >= MIN_DIFFERENT_SIZES,
+                    "{} has only {} different sizes",
+                    name,
+                    sizes.len()
+                );
+            };
+        assert_random("initiation", 149..=276, |sent| sent.init);
+        assert_random("response", 93..=220, |sent| sent.response);
+    }
+
+    #[test]
+    fn message_sizes_are_fixed_when_not_obfuscated() {
+        let sent = sizes_of_sent_messages(Obfuscation::Off);
+        assert_eq!(sent.init, 148);
+        assert_eq!(sent.response, 92);
+        assert_eq!(sent.keepalive, 32);
     }
 
     #[test]
@@ -1235,13 +1305,16 @@ mod tests {
 
     #[test]
     fn too_small_buffer_is_always_an_error_and_changes_nothing() {
-        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+        for (obfuscation, padding) in [
+            (Obfuscation::Off, 0),
+            (Obfuscation::HeaderMask, MAX_PADDING),
+        ] {
             let (mut initiator, mut responder) = create_two_tuns(obfuscation);
             let ip_packet = create_ipv4_udp_packet();
 
             let mut init = Vec::new();
             assert_smallest_buffer(
-                HANDSHAKE_INIT_SZ as usize,
+                HANDSHAKE_INIT_SZ as usize + padding,
                 WireGuardError::DestinationBufferTooSmall,
                 |dst| {
                     init = expect_packet(initiator.encapsulate(&ip_packet, dst))?;
@@ -1252,7 +1325,7 @@ mod tests {
 
             let mut response = Vec::new();
             assert_smallest_buffer(
-                HANDSHAKE_RESP_SZ as usize,
+                HANDSHAKE_RESP_SZ as usize + padding,
                 WireGuardError::DestinationBufferTooSmall,
                 |dst| {
                     response = expect_packet(responder.decapsulate(None, &mut init.clone(), dst))?;
@@ -1261,7 +1334,7 @@ mod tests {
             );
 
             assert_smallest_buffer(
-                message_data_len(0),
+                message_data_len(padding),
                 WireGuardError::DestinationBufferTooSmall,
                 |dst| {
                     expect_packet(initiator.decapsulate(None, &mut response.clone(), dst))?;

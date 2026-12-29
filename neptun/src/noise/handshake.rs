@@ -4,7 +4,9 @@
 
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
 use crate::noise::errors::WireGuardError;
-use crate::noise::obfuscation::{mask_header, message_len, Obfuscation, ObfuscationKey};
+use crate::noise::obfuscation::{
+    mask_header, max_padding, message_len, pad_and_mask, Obfuscation, ObfuscationKey, MAX_PADDING,
+};
 use crate::noise::session::Session;
 use crate::serialization::PubKey;
 #[cfg(not(feature = "mock-instant"))]
@@ -539,7 +541,7 @@ impl Handshake {
         buffer: &[u8],
         message_len: usize,
     ) -> Result<(), WireGuardError> {
-        if buffer.len() < message_len {
+        if buffer.len() < message_len + max_padding(self.params.sending_obfuscation_key.as_ref()) {
             return Err(WireGuardError::DestinationBufferTooSmall);
         }
         Ok(())
@@ -795,10 +797,11 @@ impl Handshake {
     fn append_mac1_and_mac2<'a>(
         &mut self,
         local_index: u32,
+        message_len: usize,
         dst: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
-        let mac1_off = dst.len() - 32;
-        let mac2_off = dst.len() - 16;
+        let mac1_off = message_len - 32;
+        let mac2_off = message_len - 16;
 
         // msg.mac1 = MAC(HASH(LABEL_MAC1 || responder.static_public), msg[0:offsetof(msg.mac1)])
         let msg_mac1 = b2s_keyed_mac_16(
@@ -825,16 +828,19 @@ impl Handshake {
             random_mac2
         };
 
-        dst.get_mut(mac2_off..)
+        dst.get_mut(mac2_off..message_len)
             .ok_or(WireGuardError::InvalidIndex)?
             .copy_from_slice(&msg_mac2[..]);
 
         self.cookies.index = local_index;
         self.cookies.last_mac1 = Some(msg_mac1);
-        if let Some(key) = &self.params.sending_obfuscation_key {
-            mask_header(key, dst)?;
-        }
-        Ok(dst)
+
+        let Some(key) = &self.params.sending_obfuscation_key else {
+            return dst
+                .get_mut(..message_len)
+                .ok_or(WireGuardError::InvalidIndex);
+        };
+        pad_and_mask(key, dst, message_len, MAX_PADDING)
     }
 
     pub(super) fn format_handshake_initiation<'a>(
@@ -912,11 +918,7 @@ impl Handshake {
             }),
         );
 
-        self.append_mac1_and_mac2(
-            local_index,
-            dst.get_mut(..super::HANDSHAKE_INIT_SZ as usize)
-                .ok_or(WireGuardError::InvalidIndex)?,
-        )
+        self.append_mac1_and_mac2(local_index, super::HANDSHAKE_INIT_SZ as usize, dst)
     }
 
     fn format_handshake_response<'a>(
@@ -1007,11 +1009,7 @@ impl Handshake {
         let temp2 = b2s_hmac(&temp1, &[0x01])?;
         let temp3 = b2s_hmac2(&temp1, &temp2, &[0x02])?;
 
-        let dst = self.append_mac1_and_mac2(
-            local_index,
-            dst.get_mut(..super::HANDSHAKE_RESP_SZ as usize)
-                .ok_or(WireGuardError::InvalidIndex)?,
-        )?;
+        let dst = self.append_mac1_and_mac2(local_index, super::HANDSHAKE_RESP_SZ as usize, dst)?;
 
         Ok((
             dst,
@@ -1106,13 +1104,14 @@ mod tests {
             .unwrap();
             handshake.cookies.write_cookie = Some(COOKIE);
 
-            let mut packet = [0u8; HANDSHAKE_INIT_SZ as usize];
-            handshake.format_handshake_initiation(&mut packet).unwrap();
+            let mut buffer = [0u8; HANDSHAKE_INIT_SZ as usize + MAX_PADDING];
+            let packet = handshake.format_handshake_initiation(&mut buffer).unwrap();
             if let Some(key) = &handshake.params.sending_obfuscation_key {
-                mask_header(key, &mut packet).unwrap();
+                mask_header(key, packet).unwrap();
             }
 
-            let (message, mac2) = packet.split_at(packet.len() - MAC2_SIZE);
+            let (message, _padding) = packet.split_at(HANDSHAKE_INIT_SZ as usize);
+            let (message, mac2) = message.split_at(message.len() - MAC2_SIZE);
             let expected_mac2 = b2s_keyed_mac_16(&COOKIE, message).unwrap();
             assert_eq!(mac2, expected_mac2, "obfuscation: {:?}", obfuscation);
         }

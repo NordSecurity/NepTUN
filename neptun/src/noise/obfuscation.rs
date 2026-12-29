@@ -5,6 +5,7 @@ use crate::noise::{
     HANDSHAKE_RESP_SZ,
 };
 use crate::x25519;
+use rand_core::{OsRng, RngCore};
 
 const LABEL: &[u8; 13] = b"obfuscation--";
 
@@ -45,6 +46,39 @@ pub(crate) fn mask_header(key: &ObfuscationKey, packet: &mut [u8]) -> Result<(),
     Ok(())
 }
 
+pub(crate) fn max_padding(key: Option<&ObfuscationKey>) -> usize {
+    key.map_or(0, |_| MAX_PADDING)
+}
+
+pub(crate) fn random_padding_len(max_padding: usize) -> usize {
+    if max_padding == 0 {
+        return 0;
+    }
+    1 + OsRng.next_u32() as usize % max_padding
+}
+
+pub(crate) fn pad_and_mask<'a>(
+    key: &ObfuscationKey,
+    buffer: &'a mut [u8],
+    message_len: usize,
+    max_padding: usize,
+) -> Result<&'a mut [u8], WireGuardError> {
+    if buffer.len() < message_len + max_padding {
+        return Err(WireGuardError::DestinationBufferTooSmall);
+    }
+
+    let padded_len = message_len + random_padding_len(max_padding);
+    let packet = buffer
+        .get_mut(..padded_len)
+        .ok_or(WireGuardError::DestinationBufferTooSmall)?;
+    let padding = packet
+        .get_mut(message_len..)
+        .ok_or(WireGuardError::InvalidLength)?;
+    OsRng.fill_bytes(padding);
+    mask_header(key, packet)?;
+    Ok(packet)
+}
+
 pub(crate) fn message_len(packet: &[u8]) -> usize {
     let Some(message_type) = packet.first_chunk() else {
         return packet.len();
@@ -65,7 +99,7 @@ pub(crate) fn has_cookie_reply_size(packet: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::{OsRng, RngCore};
+    use std::collections::HashSet;
 
     const MIN_PACKET_SIZE: usize = MASK_SIZE + SAMPLE_SIZE;
     const MAX_PACKET_SIZE: usize = 1500;
@@ -91,6 +125,44 @@ mod tests {
         let mut packet = hex::decode(PACKET).unwrap();
         mask_header(&key, &mut packet).unwrap();
         assert_eq!(hex::encode(packet), MASKED);
+    }
+
+    #[test]
+    fn random_padding_len_covers_the_whole_range() {
+        const DRAWS_PER_LENGTH: usize = 50;
+
+        for max_padding in [0, 1, 28, 84, MAX_PADDING] {
+            let mut lengths: Vec<usize> = (0..=max_padding * DRAWS_PER_LENGTH)
+                .map(|_| random_padding_len(max_padding))
+                .collect();
+            lengths.sort_unstable();
+            lengths.dedup();
+
+            let min_padding = max_padding.min(1);
+            let expected: Vec<usize> = (min_padding..=max_padding).collect();
+            assert_eq!(lengths, expected);
+        }
+    }
+
+    #[test]
+    fn padding_is_random_and_the_message_is_not_changed() {
+        const PACKETS: usize = 100;
+        const MESSAGE: [u8; MIN_PACKET_SIZE] = [0xaa; MIN_PACKET_SIZE];
+        const MIN_DIFFERENT_BYTES: usize = 200;
+
+        let key = random_key();
+        let mut padding_bytes = HashSet::new();
+        for _ in 0..PACKETS {
+            let mut buffer = [0u8; MESSAGE.len() + MAX_PADDING];
+            buffer[..MESSAGE.len()].copy_from_slice(&MESSAGE);
+
+            let packet = pad_and_mask(&key, &mut buffer, MESSAGE.len(), MAX_PADDING).unwrap();
+            mask_header(&key, packet).unwrap();
+            let (message, padding) = packet.split_at(MESSAGE.len());
+            assert_eq!(message, MESSAGE);
+            padding_bytes.extend(padding.iter().copied());
+        }
+        assert!(padding_bytes.len() >= MIN_DIFFERENT_BYTES);
     }
 
     #[test]
