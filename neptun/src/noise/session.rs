@@ -35,6 +35,8 @@ impl std::fmt::Debug for Session {
 pub(crate) const DATA_OFFSET: usize = 16;
 /// The overhead of the AEAD
 const AEAD_SIZE: usize = 16;
+/// IP packets never start with this byte, because their first four bits are the version
+const KEEPALIVE_PADDING: u8 = 0;
 
 // Receiving buffer constants
 const WORD_SIZE: u64 = 64;
@@ -308,6 +310,10 @@ impl Session {
 
         // After decryption is done, check counter again, and mark as received
         self.receiving_counter_mark(packet.counter)?;
+
+        if self.obfuscation_key.is_some() && ret.first() == Some(&KEEPALIVE_PADDING) {
+            return Ok(&mut []);
+        }
         Ok(ret)
     }
 

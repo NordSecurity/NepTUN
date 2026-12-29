@@ -33,9 +33,9 @@ mod test_protect;
 
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::parse_handshake_anon;
-use crate::noise::obfuscation::Obfuscation;
+use crate::noise::obfuscation::{has_cookie_reply_size, Obfuscation};
 use crate::noise::rate_limiter::RateLimiter;
-use crate::noise::{Packet, Tunn, TunnResult, COOKIE_REPLY_SZ};
+use crate::noise::{Packet, Tunn, TunnResult};
 use crate::serialization::PubKey;
 use crate::x25519;
 use allowed_ips::AllowedIps;
@@ -1164,12 +1164,15 @@ impl Device {
                     // The rate limiter initially checks mac1 and mac2, and optionally asks to send a cookie
                     let parsed_packet = match rate_limiter {
                         Some(rate_limiter) => {
-                            if rate_limiter.unmask(packet).is_err() {
-                                debug!("failed to unmask the packet");
-                                continue;
-                            }
+                            let message = match rate_limiter.unmask(packet) {
+                                Ok(message_len) => packet.get(..message_len).unwrap_or_default(),
+                                Err(_) => {
+                                    debug!("failed to unmask the packet");
+                                    continue;
+                                }
+                            };
 
-                            match rate_limiter.verify_packet(Some(sock.ip()), packet, &mut t.dst_buf) {
+                            match rate_limiter.verify_packet(Some(sock.ip()), message, &mut t.dst_buf) {
                                 Ok(packet) => packet,
                                 Err(TunnResult::WriteToNetwork(cookie)) => {
                                     if let Err(err) = udp.send_to(cookie, &addr) {
@@ -1177,16 +1180,18 @@ impl Device {
                                     }
                                     continue;
                                 }
-                                Err(e) => {
+                                Err(TunnResult::Err(WireGuardError::InvalidPacket)) => {
                                     match d.parse_cookie_reply(packet, sock) {
                                         Some(packet) => packet,
                                         None => {
-                                            debug!("verify packet failed: {e:?}");
-                                            continue
+                                            debug!("failed to parse the packet");
+                                            continue;
                                         }
                                     }
-
-
+                                }
+                                Err(e) => {
+                                    debug!("verify packet failed: {e:?}");
+                                    continue;
                                 }
                             }
                         },
@@ -1448,7 +1453,7 @@ impl Device {
         packet: &'a mut [u8],
         source: SocketAddr,
     ) -> Option<Packet<'a>> {
-        if self.config.obfuscation == Obfuscation::Off || packet.len() != COOKIE_REPLY_SZ as usize {
+        if self.config.obfuscation == Obfuscation::Off || !has_cookie_reply_size(packet) {
             return None;
         }
 
@@ -1456,8 +1461,8 @@ impl Device {
             .peers
             .values()
             .find(|peer| peer.endpoint().addr == Some(source))?;
-        peer.tunnel.lock().unmask_cookie_reply(packet).ok()?;
-        Tunn::parse_incoming_packet(packet).ok()
+        let message_len = peer.tunnel.lock().unmask_cookie_reply(packet).ok()?;
+        Tunn::parse_incoming_packet(packet.get(..message_len)?).ok()
     }
 }
 

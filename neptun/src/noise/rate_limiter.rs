@@ -3,7 +3,7 @@
 
 use super::handshake::{b2s_hash, b2s_keyed_mac_16, b2s_keyed_mac_16_2, b2s_mac_24};
 use crate::noise::handshake::{LABEL_COOKIE, LABEL_MAC1};
-use crate::noise::obfuscation::{mask_header, Obfuscation, ObfuscationKey};
+use crate::noise::obfuscation::{mask_header, message_len, Obfuscation, ObfuscationKey};
 use crate::noise::{HandshakeInit, HandshakeResponse, Packet, Tunn, TunnResult, WireGuardError};
 
 #[cfg(feature = "mock-instant")]
@@ -78,11 +78,13 @@ impl RateLimiter {
         }
     }
 
-    pub fn unmask(&self, packet: &mut [u8]) -> Result<(), WireGuardError> {
-        if let Some(key) = &self.receiving_obfuscation_key {
-            mask_header(key, packet)?;
-        }
-        Ok(())
+    /// Unmasks the packet in place and returns its length without padding
+    pub fn unmask(&self, packet: &mut [u8]) -> Result<usize, WireGuardError> {
+        let Some(key) = &self.receiving_obfuscation_key else {
+            return Ok(packet.len());
+        };
+        mask_header(key, packet)?;
+        Ok(message_len(packet))
     }
 
     fn rand_bytes() -> [u8; 32] {

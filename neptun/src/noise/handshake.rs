@@ -4,7 +4,7 @@
 
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
 use crate::noise::errors::WireGuardError;
-use crate::noise::obfuscation::{mask_header, Obfuscation, ObfuscationKey};
+use crate::noise::obfuscation::{mask_header, message_len, Obfuscation, ObfuscationKey};
 use crate::noise::session::Session;
 use crate::serialization::PubKey;
 #[cfg(not(feature = "mock-instant"))]
@@ -526,11 +526,12 @@ impl Handshake {
         self.params.obfuscation
     }
 
-    pub(crate) fn unmask_cookie_reply(&self, packet: &mut [u8]) -> Result<(), WireGuardError> {
+    pub(crate) fn unmask_cookie_reply(&self, packet: &mut [u8]) -> Result<usize, WireGuardError> {
         let Some(key) = &self.params.sending_obfuscation_key else {
-            return Ok(());
+            return Ok(packet.len());
         };
-        mask_header(key, packet)
+        mask_header(key, packet)?;
+        Ok(message_len(packet))
     }
 
     pub(super) fn check_buffer(

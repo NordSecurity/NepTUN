@@ -1,6 +1,8 @@
 use crate::noise::{
     errors::WireGuardError,
     handshake::{b2s_hash, b2s_keyed_mac_16},
+    MessageType, COOKIE_REPLY, COOKIE_REPLY_SZ, HANDSHAKE_INIT, HANDSHAKE_INIT_SZ, HANDSHAKE_RESP,
+    HANDSHAKE_RESP_SZ,
 };
 use crate::x25519;
 
@@ -8,6 +10,9 @@ const LABEL: &[u8; 13] = b"obfuscation--";
 
 const MASK_SIZE: usize = 16;
 const SAMPLE_SIZE: usize = 16;
+
+pub(crate) const MAX_PADDING: usize = 128;
+const MAX_PADDED_COOKIE_REPLY_SIZE: usize = COOKIE_REPLY_SZ as usize + MAX_PADDING;
 
 pub type ObfuscationKey = [u8; 32];
 
@@ -38,6 +43,23 @@ pub(crate) fn mask_header(key: &ObfuscationKey, packet: &mut [u8]) -> Result<(),
         *byte ^= mask_byte;
     }
     Ok(())
+}
+
+pub(crate) fn message_len(packet: &[u8]) -> usize {
+    let Some(message_type) = packet.first_chunk() else {
+        return packet.len();
+    };
+    let size = match MessageType::from_le_bytes(*message_type) {
+        HANDSHAKE_INIT => HANDSHAKE_INIT_SZ,
+        HANDSHAKE_RESP => HANDSHAKE_RESP_SZ,
+        COOKIE_REPLY => COOKIE_REPLY_SZ,
+        _ => return packet.len(),
+    };
+    packet.len().min(size as usize)
+}
+
+pub(crate) fn has_cookie_reply_size(packet: &[u8]) -> bool {
+    (COOKIE_REPLY_SZ as usize..=MAX_PADDED_COOKIE_REPLY_SIZE).contains(&packet.len())
 }
 
 #[cfg(test)]

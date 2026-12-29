@@ -15,7 +15,7 @@ use session::DATA_OFFSET;
 
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::Handshake;
-use crate::noise::obfuscation::Obfuscation;
+use crate::noise::obfuscation::{has_cookie_reply_size, Obfuscation};
 use crate::noise::rate_limiter::RateLimiter;
 use crate::noise::session::{message_data_len, Session};
 use crate::noise::timers::{TimerName, Timers};
@@ -461,13 +461,15 @@ impl Tunn {
             return self.send_queued_packet(dst);
         }
 
+        let message = match self.unmask(datagram) {
+            Ok(message) => message,
+            Err(e) => return TunnResult::Err(e),
+        };
+
         let mut cookie = [0u8; COOKIE_REPLY_SZ as usize];
-        if let Err(e) = self.unmask(datagram) {
-            return TunnResult::Err(e);
-        }
         let packet = match self
             .rate_limiter
-            .verify_packet(src_addr, datagram, &mut cookie)
+            .verify_packet(src_addr, message, &mut cookie)
         {
             Ok(packet) => packet,
             Err(TunnResult::WriteToNetwork(cookie)) => {
@@ -634,18 +636,26 @@ impl Tunn {
         Ok(TunnResult::Done)
     }
 
-    fn unmask(&self, packet: &mut [u8]) -> Result<(), WireGuardError> {
+    fn unmask<'a>(&self, packet: &'a mut [u8]) -> Result<&'a [u8], WireGuardError> {
         // Try it the normal way, if it doesn't work and the size indicates the
         // cookie, try the other key
-        self.rate_limiter.unmask(packet)?;
-        if packet.len() != COOKIE_REPLY_SZ as usize || Tunn::parse_incoming_packet(packet).is_ok() {
-            return Ok(());
+        let mut message_len = self.rate_limiter.unmask(packet)?;
+        if has_cookie_reply_size(packet) && !Self::is_message(packet, message_len) {
+            message_len = self.unmask_cookie_reply(packet)?;
         }
 
-        self.unmask_cookie_reply(packet)
+        packet
+            .get(..message_len)
+            .ok_or(WireGuardError::InvalidLength)
     }
 
-    pub(crate) fn unmask_cookie_reply(&self, packet: &mut [u8]) -> Result<(), WireGuardError> {
+    fn is_message(packet: &[u8], message_len: usize) -> bool {
+        packet
+            .get(..message_len)
+            .is_some_and(|message| Self::parse_incoming_packet(message).is_ok())
+    }
+
+    pub(crate) fn unmask_cookie_reply(&self, packet: &mut [u8]) -> Result<usize, WireGuardError> {
         self.rate_limiter.unmask(packet)?;
         self.handshake.unmask_cookie_reply(packet)
     }
@@ -826,6 +836,7 @@ mod tests {
     use mock_instant::thread_local::MockClock;
 
     use super::*;
+    use crate::noise::obfuscation::MAX_PADDING;
     use rand_core::{OsRng, RngCore};
     use std::cmp::Reverse;
     use std::collections::{HashMap, HashSet};
@@ -1037,6 +1048,13 @@ mod tests {
         assert!(matches!(packet, Packet::PacketData(_)));
     }
 
+    fn unmask_message(receiver: &Tunn, packet: &[u8]) -> Vec<u8> {
+        let mut packet = packet.to_vec();
+        let message_len = receiver.rate_limiter.unmask(&mut packet).unwrap();
+        packet.truncate(message_len);
+        packet
+    }
+
     fn mac2_of_handshake_messages(obfuscation: Obfuscation) -> Vec<[u8; MAC2_SIZE]> {
         const INITIATIONS: usize = 10;
 
@@ -1147,6 +1165,28 @@ mod tests {
             assert_eq!(response.len(), HANDSHAKE_RESP_SZ as usize);
 
             let keepalive = parse_handshake_resp(&mut initiator, response);
+            parse_keepalive(&mut responder, &keepalive);
+        }
+    }
+
+    fn change_padding(receiver: &Tunn, packet: &[u8], padding_len: usize) -> Vec<u8> {
+        let mut packet = unmask_message(receiver, packet);
+        let mut padding = vec![0u8; padding_len];
+        OsRng.fill_bytes(&mut padding);
+        packet.extend(padding);
+        receiver.rate_limiter.unmask(&mut packet).unwrap();
+        packet
+    }
+
+    #[test]
+    fn handshake_messages_with_any_padding_are_accepted() {
+        for padding_len in [0, 1, 15, 16, MAX_PADDING, MAX_PADDING + 1, 1000] {
+            let (mut initiator, mut responder) = create_two_tuns(Obfuscation::HeaderMask);
+            let init = create_handshake_init(&mut initiator);
+            let init = change_padding(&responder, &init, padding_len);
+            let response = create_handshake_response(&mut responder, &init);
+            let response = change_padding(&initiator, &response, padding_len);
+            let keepalive = parse_handshake_resp(&mut initiator, &response);
             parse_keepalive(&mut responder, &keepalive);
         }
     }
