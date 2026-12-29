@@ -1256,7 +1256,7 @@ impl Device {
                         loop {
                             let res = {
                                 let mut tun = peer.tunnel.lock();
-                                tun.decapsulate(None, &[], &mut t.dst_buf[..])
+                                tun.decapsulate(None, &mut [], &mut t.dst_buf[..])
                             };
 
                             let TunnResult::WriteToNetwork(packet) = res else {
@@ -1331,7 +1331,7 @@ impl Device {
                                 #[allow(clippy::indexing_slicing)]
                                 tun.decapsulate(
                                     Some(peer_addr),
-                                    t.src_buf[..read_bytes].as_ref(),
+                                    &mut t.src_buf[..read_bytes],
                                     &mut buffer[..],
                                 )
                             };
@@ -1374,7 +1374,7 @@ impl Device {
                                     let mut dst_buf = [0u8; MAX_PKT_SIZE];
                                     let res = {
                                         let mut tun = peer.tunnel.lock();
-                                        tun.decapsulate(None, &[], &mut dst_buf[..])
+                                        tun.decapsulate(None, &mut [], &mut dst_buf[..])
                                     };
                                     let TunnResult::WriteToNetwork(packet) = res else {
                                         break;
@@ -2020,7 +2020,7 @@ mod tests {
         // confirms the session.
         let (len, _) = sock_a.recv_from(&mut rx_buf).unwrap();
         let TunnResult::WriteToNetwork(keepalive) =
-            tunnel.decapsulate(None, &rx_buf[..len], &mut tx_buf)
+            tunnel.decapsulate(None, &mut rx_buf[..len], &mut tx_buf)
         else {
             panic!("expected keepalive after handshake response");
         };

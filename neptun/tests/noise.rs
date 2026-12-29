@@ -92,11 +92,11 @@ async fn test_tx_rx_bytes_counters() {
         .await
         .expect("Failed to recv");
 
-    match b
-        .tunnel
-        .lock()
-        .decapsulate(None, &receiving_buffer[..bytes_read], &mut sending_buffer)
-    {
+    match b.tunnel.lock().decapsulate(
+        None,
+        &mut receiving_buffer[..bytes_read],
+        &mut sending_buffer,
+    ) {
         TunnResult::WriteToNetwork(msg) => {
             b.client_socket
                 .send_to(msg, a.client_address)
@@ -115,11 +115,11 @@ async fn test_tx_rx_bytes_counters() {
         .await
         .expect("Failed to recv");
 
-    match a
-        .tunnel
-        .lock()
-        .decapsulate(None, &receiving_buffer[..bytes_read], &mut sending_buffer)
-    {
+    match a.tunnel.lock().decapsulate(
+        None,
+        &mut receiving_buffer[..bytes_read],
+        &mut sending_buffer,
+    ) {
         TunnResult::WriteToNetwork(msg) => {
             // This will send a keepalive
             a.client_socket
@@ -139,11 +139,11 @@ async fn test_tx_rx_bytes_counters() {
         .await
         .expect("Failed to recv");
 
-    match b
-        .tunnel
-        .lock()
-        .decapsulate(None, &receiving_buffer[..bytes_read], &mut sending_buffer)
-    {
+    match b.tunnel.lock().decapsulate(
+        None,
+        &mut receiving_buffer[..bytes_read],
+        &mut sending_buffer,
+    ) {
         TunnResult::Done => (),
         TunnResult::Err(e) => panic!("Decapsulate error: {:?}", e),
         _ => panic!("Unexpected TunnResult during handshake phase"),

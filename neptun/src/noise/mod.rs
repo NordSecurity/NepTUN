@@ -438,13 +438,15 @@ impl Tunn {
     /// Receives a UDP datagram from the network and parses it.
     /// Returns TunnResult.
     ///
+    /// The datagram is changed in place, so don't pass the same one twice.
+    ///
     /// If the result is of type TunnResult::WriteToNetwork, should repeat the call with empty datagram,
     /// until TunnResult::Done is returned. If batch processing packets, it is OK to defer until last
     /// packet is processed.
     pub fn decapsulate<'a>(
         &mut self,
         src_addr: Option<IpAddr>,
-        datagram: &[u8],
+        datagram: &mut [u8],
         dst: &'a mut [u8],
     ) -> TunnResult<'a> {
         if datagram.is_empty() {
@@ -453,14 +455,12 @@ impl Tunn {
         }
 
         let mut cookie = [0u8; COOKIE_REPLY_SZ as usize];
-        // TODO: this is slow
-        let mut datagram = datagram.to_vec();
-        if let Err(e) = self.unmask(&mut datagram) {
+        if let Err(e) = self.unmask(datagram) {
             return TunnResult::Err(e);
         }
         let packet = match self
             .rate_limiter
-            .verify_packet(src_addr, &datagram, &mut cookie)
+            .verify_packet(src_addr, datagram, &mut cookie)
         {
             Ok(packet) => packet,
             Err(TunnResult::WriteToNetwork(cookie)) => {
@@ -874,7 +874,7 @@ mod tests {
 
     fn create_handshake_response(tun: &mut Tunn, handshake_init: &[u8]) -> Vec<u8> {
         let mut dst = vec![0u8; 2048];
-        let handshake_resp = tun.decapsulate(None, handshake_init, &mut dst);
+        let handshake_resp = tun.decapsulate(None, &mut handshake_init.to_vec(), &mut dst);
         assert!(matches!(handshake_resp, TunnResult::WriteToNetwork(_)));
 
         let handshake_resp = if let TunnResult::WriteToNetwork(sent) = handshake_resp {
@@ -888,7 +888,7 @@ mod tests {
 
     fn parse_handshake_resp(tun: &mut Tunn, handshake_resp: &[u8]) -> Vec<u8> {
         let mut dst = vec![0u8; 2048];
-        let keepalive = tun.decapsulate(None, handshake_resp, &mut dst);
+        let keepalive = tun.decapsulate(None, &mut handshake_resp.to_vec(), &mut dst);
         assert!(matches!(keepalive, TunnResult::WriteToNetwork(_)));
 
         let keepalive = if let TunnResult::WriteToNetwork(sent) = keepalive {
@@ -902,7 +902,7 @@ mod tests {
 
     fn parse_keepalive(tun: &mut Tunn, keepalive: &[u8]) {
         let mut dst = vec![0u8; 2048];
-        let keepalive = tun.decapsulate(None, keepalive, &mut dst);
+        let keepalive = tun.decapsulate(None, &mut keepalive.to_vec(), &mut dst);
         assert!(matches!(keepalive, TunnResult::Done));
     }
 
@@ -943,7 +943,9 @@ mod tests {
 
     fn decapsulate_payload(tun: &mut Tunn, datagram: &[u8]) -> Vec<u8> {
         let mut dst = vec![0u8; datagram.len()];
-        let TunnResult::WriteToTunnel(packet, _) = tun.decapsulate(None, datagram, &mut dst) else {
+        let TunnResult::WriteToTunnel(packet, _) =
+            tun.decapsulate(None, &mut datagram.to_vec(), &mut dst)
+        else {
             panic!("Failed to decrypt a datagram of {} bytes.", datagram.len());
         };
         let parsed = etherparse::SlicedPacket::from_ip(packet).unwrap();
@@ -1105,8 +1107,8 @@ mod tests {
                 create_two_tuns_with_responder_under_load(is_obfuscated);
             let mut dst = [0u8; HANDSHAKE_INIT_SZ as usize];
 
-            let init = create_handshake_init(&mut initiator);
-            let reply = responder.decapsulate(Some(INITIATOR_ADDR), &init, &mut dst);
+            let mut init = create_handshake_init(&mut initiator);
+            let reply = responder.decapsulate(Some(INITIATOR_ADDR), &mut init, &mut dst);
             let TunnResult::WriteToNetwork(cookie_reply) = reply else {
                 panic!("Expected a cookie reply, got {:?}.", reply);
             };
@@ -1123,7 +1125,7 @@ mod tests {
 
             let mut init = [0u8; HANDSHAKE_INIT_SZ as usize];
             initiator.format_handshake_initiation(&mut init, FORCE_RESEND);
-            let reply = responder.decapsulate(Some(INITIATOR_ADDR), &init, &mut dst);
+            let reply = responder.decapsulate(Some(INITIATOR_ADDR), &mut init, &mut dst);
             let TunnResult::WriteToNetwork(response) = reply else {
                 panic!("Expected a handshake response, got {:?}.", reply);
             };

@@ -177,7 +177,7 @@ impl Client {
                 .tunn
                 .as_mut()
                 .expect("This function should only be called on clients with a Tunn object")
-                .decapsulate(None, &self.buf[0..bytes_read], &mut decap_buf);
+                .decapsulate(None, &mut self.buf[0..bytes_read], &mut decap_buf);
             match tr {
                 TunnResult::Done => break,
                 TunnResult::WriteToNetwork(p) => {
