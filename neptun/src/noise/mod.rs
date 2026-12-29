@@ -353,7 +353,7 @@ impl Tunn {
         if payload_len != 0 {
             self.timer_tick(TimerName::TimeLastDataPacketSent);
         }
-        self.tx_bytes += packet.len() as u64;
+        self.tx_bytes += message_data_len(payload_len) as u64;
 
         TunnResult::WriteToNetwork(packet)
     }
@@ -477,7 +477,7 @@ impl Tunn {
                     Some(d) => d.copy_from_slice(cookie),
                     None => return TunnResult::Err(WireGuardError::InvalidLength),
                 }
-                self.tx_bytes += cookie.len() as u64;
+                self.tx_bytes += COOKIE_REPLY_SZ;
                 if let Some(d) = dst.get_mut(..cookie.len()) {
                     return TunnResult::WriteToNetwork(d);
                 } else {
@@ -572,7 +572,7 @@ impl Tunn {
 
         // We are ready to send a Handshake response
         // Increase the tx_bytes accordingly
-        self.tx_bytes += packet.len() as u64;
+        self.tx_bytes += HANDSHAKE_RESP_SZ;
         Ok(TunnResult::WriteToNetwork(packet))
     }
 
@@ -608,7 +608,7 @@ impl Tunn {
         self.set_current_session(l_idx);
 
         tracing::debug!("Sending keepalive");
-        self.tx_bytes += keepalive_packet.len() as u64;
+        self.tx_bytes += message_data_len(0) as u64;
 
         Ok(TunnResult::WriteToNetwork(keepalive_packet)) // Send a keepalive as a response
     }
@@ -721,7 +721,7 @@ impl Tunn {
                     self.timer_tick(TimerName::TimeLastHandshakeStarted);
                 }
                 self.timer_tick(TimerName::TimeLastPacketSent);
-                self.tx_bytes += packet.len() as u64;
+                self.tx_bytes += HANDSHAKE_INIT_SZ;
 
                 TunnResult::WriteToNetwork(packet)
             }
@@ -1166,6 +1166,25 @@ mod tests {
 
             let keepalive = parse_handshake_resp(&mut initiator, response);
             parse_keepalive(&mut responder, &keepalive);
+
+            let (_, responder_tx, ..) = responder.stats();
+            let (_, _, initiator_rx, ..) = initiator.stats();
+            assert_eq!(responder_tx, COOKIE_REPLY_SZ + HANDSHAKE_RESP_SZ);
+            assert_eq!(responder_tx, initiator_rx);
+        }
+    }
+
+    #[test]
+    fn byte_counters_do_not_include_padding() {
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+            let (initiator, responder) = create_two_tuns_and_handshake(obfuscation);
+            let (_, initiator_tx, initiator_rx, ..) = initiator.stats();
+            let (_, responder_tx, responder_rx, ..) = responder.stats();
+
+            assert_eq!(initiator_tx, HANDSHAKE_INIT_SZ + DATA_OVERHEAD_SZ);
+            assert_eq!(responder_tx, HANDSHAKE_RESP_SZ);
+            assert_eq!(responder_rx, initiator_tx);
+            assert_eq!(initiator_rx, responder_tx);
         }
     }
 
