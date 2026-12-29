@@ -6,6 +6,7 @@ use std::{net::SocketAddr, str::FromStr, sync::Arc};
 use tokio::net::UdpSocket;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use neptun::noise::obfuscation::Obfuscation;
 use neptun::noise::{Tunn, TunnResult, HANDSHAKE_INIT_SZ, HANDSHAKE_RESP_SZ};
 
 const MAX_PACKET: usize = 2048;
@@ -38,7 +39,7 @@ impl WGClient {
                     None,
                     0,
                     None,
-                    false,
+                    Obfuscation::Off,
                 )
                 .expect("Failed to create client tunnel"),
             )),

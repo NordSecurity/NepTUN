@@ -3,7 +3,7 @@
 
 use super::handshake::{b2s_hash, b2s_keyed_mac_16, b2s_keyed_mac_16_2, b2s_mac_24};
 use crate::noise::handshake::{LABEL_COOKIE, LABEL_MAC1};
-use crate::noise::obfuscation::{mask_header, ObfuscationKey};
+use crate::noise::obfuscation::{mask_header, Obfuscation, ObfuscationKey};
 use crate::noise::{HandshakeInit, HandshakeResponse, Packet, Tunn, TunnResult, WireGuardError};
 
 #[cfg(feature = "mock-instant")]
@@ -57,10 +57,11 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
-    pub fn new(public_key: &crate::x25519::PublicKey, limit: u64, is_obfuscated: bool) -> Self {
-        let receiving_obfuscation_key = is_obfuscated
-            .then(|| b2s_hash(crate::noise::obfuscation::LABEL, public_key.as_bytes()));
-
+    pub fn new(
+        public_key: &crate::x25519::PublicKey,
+        limit: u64,
+        obfuscation: Obfuscation,
+    ) -> Self {
         let mut secret_key = [0u8; 16];
         OsRng.fill_bytes(&mut secret_key);
         RateLimiter {
@@ -73,7 +74,7 @@ impl RateLimiter {
             limit,
             count: Mutex::new(0),
             last_reset: Mutex::new(Instant::now()),
-            receiving_obfuscation_key,
+            receiving_obfuscation_key: obfuscation.key(public_key),
         }
     }
 

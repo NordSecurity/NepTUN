@@ -225,6 +225,7 @@ impl Peer {
 mod tests {
     use super::*;
     use crate::device::test_protect::RecordingProtect;
+    use crate::noise::obfuscation::Obfuscation;
     use std::collections::HashSet;
     use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -236,7 +237,16 @@ mod tests {
         let b_secret_key = StaticSecret::random_from_rng(rand_core::OsRng);
         let b_public_key = PublicKey::from(&b_secret_key);
 
-        let tunnel = Tunn::new(a_secret_key, b_public_key, None, None, 0, None, false).unwrap();
+        let tunnel = Tunn::new(
+            a_secret_key,
+            b_public_key,
+            None,
+            None,
+            0,
+            None,
+            Obfuscation::Off,
+        )
+        .unwrap();
         let peer = Peer::new(
             tunnel,
             0,
@@ -257,7 +267,16 @@ mod tests {
         let b_secret_key = StaticSecret::random_from_rng(rand_core::OsRng);
         let b_public_key = PublicKey::from(&b_secret_key);
 
-        let tunnel = Tunn::new(a_secret_key, b_public_key, None, None, 0, None, false).unwrap();
+        let tunnel = Tunn::new(
+            a_secret_key,
+            b_public_key,
+            None,
+            None,
+            0,
+            None,
+            Obfuscation::Off,
+        )
+        .unwrap();
         Peer::new(
             tunnel,
             0,

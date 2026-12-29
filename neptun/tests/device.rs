@@ -23,6 +23,7 @@ use base64::encode as base64encode;
 use hex::encode;
 use neptun::device::tun::TunSocket;
 use neptun::device::{DeviceConfig, DeviceHandle};
+use neptun::noise::obfuscation::Obfuscation;
 use neptun::x25519::{PublicKey, StaticSecret};
 use rand_core::OsRng;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -278,7 +279,7 @@ impl WGHandle {
                 skt_buffer_size: None,
                 inter_thread_channel_size: None,
                 max_inter_thread_batched_pkts: None,
-                is_obfuscated: false,
+                obfuscation: Obfuscation::Off,
             },
         )
     }
@@ -514,7 +515,7 @@ fn test_wg_start_ipv4_non_connected() {
             skt_buffer_size: None,
             inter_thread_channel_size: None,
             max_inter_thread_batched_pkts: None,
-            is_obfuscated: false,
+            obfuscation: Obfuscation::Off,
         },
     );
 
@@ -814,7 +815,7 @@ fn test_wg_start_ipv6_endpoint_not_connected() {
             skt_buffer_size: None,
             inter_thread_channel_size: None,
             max_inter_thread_batched_pkts: None,
-            is_obfuscated: false,
+            obfuscation: Obfuscation::Off,
         },
     );
 

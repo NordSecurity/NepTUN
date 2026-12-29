@@ -1,11 +1,31 @@
-use crate::noise::{errors::WireGuardError, handshake::b2s_keyed_mac_16};
+use crate::noise::{
+    errors::WireGuardError,
+    handshake::{b2s_hash, b2s_keyed_mac_16},
+};
+use crate::x25519;
 
-pub(crate) const LABEL: &[u8; 13] = b"obfuscation--";
+const LABEL: &[u8; 13] = b"obfuscation--";
 
 const MASK_SIZE: usize = 16;
 const SAMPLE_SIZE: usize = 16;
 
 pub type ObfuscationKey = [u8; 32];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Obfuscation {
+    #[default]
+    Off,
+    HeaderMask,
+}
+
+impl Obfuscation {
+    pub(crate) fn key(self, public_key: &x25519::PublicKey) -> Option<ObfuscationKey> {
+        match self {
+            Obfuscation::Off => None,
+            Obfuscation::HeaderMask => Some(b2s_hash(LABEL, public_key.as_bytes())),
+        }
+    }
+}
 
 pub(crate) fn mask_header(key: &ObfuscationKey, packet: &mut [u8]) -> Result<(), WireGuardError> {
     if packet.len() < MASK_SIZE + SAMPLE_SIZE {
@@ -23,7 +43,6 @@ pub(crate) fn mask_header(key: &ObfuscationKey, packet: &mut [u8]) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::noise::handshake::b2s_hash;
     use rand_core::{OsRng, RngCore};
 
     const MIN_PACKET_SIZE: usize = MASK_SIZE + SAMPLE_SIZE;
@@ -42,7 +61,9 @@ mod tests {
         const PACKET: &str = "04000000112233440700000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf";
         const MASKED: &str = "21bf01cfe902cdfb1734dc22296ba3a6a0a1a2a3a4a5a6a7a8a9aaabacadaeaf";
 
-        let key = b2s_hash(LABEL, &hex::decode(PUBLIC_KEY).unwrap());
+        let mut public_key = [0u8; 32];
+        hex::decode_to_slice(PUBLIC_KEY, &mut public_key).unwrap();
+        let key = Obfuscation::HeaderMask.key(&public_key.into()).unwrap();
         assert_eq!(hex::encode(key), KEY);
 
         let mut packet = hex::decode(PACKET).unwrap();

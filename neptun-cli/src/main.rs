@@ -6,6 +6,7 @@ use clap::{value_parser, Arg, Command};
 use daemonize::{Daemonize, Outcome, Parent};
 use neptun::device::drop_privileges::drop_privileges;
 use neptun::device::{DeviceConfig, DeviceHandle};
+use neptun::noise::obfuscation::Obfuscation;
 use std::fs::File;
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
@@ -160,7 +161,7 @@ fn main() {
         skt_buffer_size,
         inter_thread_channel_size: None,
         max_inter_thread_batched_pkts: None,
-        is_obfuscated: false,
+        obfuscation: Obfuscation::Off,
     };
 
     let mut device_handle: DeviceHandle = match DeviceHandle::new(&tun_name, config) {

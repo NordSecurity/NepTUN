@@ -15,6 +15,7 @@ use session::DATA_OFFSET;
 
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::Handshake;
+use crate::noise::obfuscation::Obfuscation;
 use crate::noise::rate_limiter::RateLimiter;
 use crate::noise::session::{message_data_len, Session};
 use crate::noise::timers::{TimerName, Timers};
@@ -267,7 +268,7 @@ impl Tunn {
         persistent_keepalive: Option<u16>,
         index: u32,
         rate_limiter: Option<Arc<RateLimiter>>,
-        is_obfuscated: bool,
+        obfuscation: Obfuscation,
     ) -> Result<Self, &'static str> {
         let static_public = x25519::PublicKey::from(&static_private);
 
@@ -279,7 +280,7 @@ impl Tunn {
                 peer_static_public,
                 index << 8,
                 preshared_key,
-                is_obfuscated,
+                obfuscation,
             )
             .map_err(|_| "Invalid parameters")?,
             sessions: Default::default(),
@@ -294,7 +295,7 @@ impl Tunn {
                 Arc::new(RateLimiter::new(
                     &static_public,
                     PEER_HANDSHAKE_RATE_LIMIT,
-                    is_obfuscated,
+                    obfuscation,
                 ))
             }),
         };
@@ -389,7 +390,7 @@ impl Tunn {
             Arc::new(RateLimiter::new(
                 &static_public,
                 PEER_HANDSHAKE_RATE_LIMIT,
-                self.handshake.is_obfuscated(),
+                self.handshake.obfuscation(),
             ))
         });
         self.handshake
@@ -825,7 +826,7 @@ mod tests {
     const NO_MAC2: [u8; MAC2_SIZE] = [0; MAC2_SIZE];
     const FORCE_RESEND: bool = true;
 
-    fn create_two_tuns(is_obfuscated: bool) -> (Tunn, Tunn) {
+    fn create_two_tuns(obfuscation: Obfuscation) -> (Tunn, Tunn) {
         let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
         let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
         let my_idx = OsRng.next_u32();
@@ -841,7 +842,7 @@ mod tests {
             None,
             my_idx,
             None,
-            is_obfuscated,
+            obfuscation,
         )
         .unwrap();
 
@@ -852,7 +853,7 @@ mod tests {
             None,
             their_idx,
             None,
-            is_obfuscated,
+            obfuscation,
         )
         .unwrap();
 
@@ -906,8 +907,8 @@ mod tests {
         assert!(matches!(keepalive, TunnResult::Done));
     }
 
-    fn create_two_tuns_and_handshake(is_obfuscated: bool) -> (Tunn, Tunn) {
-        let (mut my_tun, mut their_tun) = create_two_tuns(is_obfuscated);
+    fn create_two_tuns_and_handshake(obfuscation: Obfuscation) -> (Tunn, Tunn) {
+        let (mut my_tun, mut their_tun) = create_two_tuns(obfuscation);
         let init = create_handshake_init(&mut my_tun);
         let resp = create_handshake_response(&mut their_tun, &init);
         let keepalive = parse_handshake_resp(&mut my_tun, &resp);
@@ -982,12 +983,12 @@ mod tests {
 
     #[test]
     fn create_two_tunnels_linked_to_eachother() {
-        let (_my_tun, _their_tun) = create_two_tuns(false);
+        let (_my_tun, _their_tun) = create_two_tuns(Obfuscation::Off);
     }
 
     #[test]
     fn handshake_init() {
-        let (mut my_tun, _their_tun) = create_two_tuns(false);
+        let (mut my_tun, _their_tun) = create_two_tuns(Obfuscation::Off);
         let init = create_handshake_init(&mut my_tun);
         let packet = Tunn::parse_incoming_packet(&init).unwrap();
         assert!(matches!(packet, Packet::HandshakeInit(_)));
@@ -995,7 +996,7 @@ mod tests {
 
     #[test]
     fn handshake_init_and_response() {
-        let (mut my_tun, mut their_tun) = create_two_tuns(false);
+        let (mut my_tun, mut their_tun) = create_two_tuns(Obfuscation::Off);
         let init = create_handshake_init(&mut my_tun);
         let resp = create_handshake_response(&mut their_tun, &init);
         let packet = Tunn::parse_incoming_packet(&resp).unwrap();
@@ -1004,7 +1005,7 @@ mod tests {
 
     #[test]
     fn full_handshake() {
-        let (mut my_tun, mut their_tun) = create_two_tuns(false);
+        let (mut my_tun, mut their_tun) = create_two_tuns(Obfuscation::Off);
         let init = create_handshake_init(&mut my_tun);
         let resp = create_handshake_response(&mut their_tun, &init);
         let keepalive = parse_handshake_resp(&mut my_tun, &resp);
@@ -1014,7 +1015,7 @@ mod tests {
 
     #[test]
     fn full_obfuscated_handshake() {
-        let (mut my_tun, mut their_tun) = create_two_tuns(true);
+        let (mut my_tun, mut their_tun) = create_two_tuns(Obfuscation::HeaderMask);
         let init = create_handshake_init(&mut my_tun);
         let resp = create_handshake_response(&mut their_tun, &init);
 
@@ -1026,10 +1027,10 @@ mod tests {
         assert!(matches!(packet, Packet::PacketData(_)));
     }
 
-    fn mac2_of_handshake_messages(is_obfuscated: bool) -> Vec<[u8; MAC2_SIZE]> {
+    fn mac2_of_handshake_messages(obfuscation: Obfuscation) -> Vec<[u8; MAC2_SIZE]> {
         const INITIATIONS: usize = 10;
 
-        let (mut initiator, mut responder) = create_two_tuns(is_obfuscated);
+        let (mut initiator, mut responder) = create_two_tuns(obfuscation);
         let mut messages = Vec::new();
         for _ in 0..INITIATIONS {
             let mut dst = [0u8; HANDSHAKE_INIT_SZ as usize];
@@ -1049,19 +1050,19 @@ mod tests {
     #[test]
     fn mac2_without_cookie_is_random_when_obfuscated() {
         let mut seen = HashSet::from([NO_MAC2]);
-        for mac2 in mac2_of_handshake_messages(true) {
+        for mac2 in mac2_of_handshake_messages(Obfuscation::HeaderMask) {
             assert!(seen.insert(mac2), "mac2 is zero or repeated: {:02x?}", mac2);
         }
     }
 
     #[test]
     fn mac2_without_cookie_is_zero_when_not_obfuscated() {
-        for mac2 in mac2_of_handshake_messages(false) {
+        for mac2 in mac2_of_handshake_messages(Obfuscation::Off) {
             assert_eq!(mac2, NO_MAC2);
         }
     }
 
-    fn create_two_tuns_with_responder_under_load(is_obfuscated: bool) -> (Tunn, Tunn) {
+    fn create_two_tuns_with_responder_under_load(obfuscation: Obfuscation) -> (Tunn, Tunn) {
         const ALWAYS_UNDER_LOAD: u64 = 0;
 
         let initiator_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
@@ -1071,7 +1072,7 @@ mod tests {
         let rate_limiter = Arc::new(RateLimiter::new(
             &responder_public_key,
             ALWAYS_UNDER_LOAD,
-            is_obfuscated,
+            obfuscation,
         ));
 
         let initiator = Tunn::new(
@@ -1081,7 +1082,7 @@ mod tests {
             None,
             1,
             None,
-            is_obfuscated,
+            obfuscation,
         )
         .unwrap();
         let responder = Tunn::new(
@@ -1091,7 +1092,7 @@ mod tests {
             None,
             2,
             Some(rate_limiter),
-            is_obfuscated,
+            obfuscation,
         )
         .unwrap();
         (initiator, responder)
@@ -1101,10 +1102,10 @@ mod tests {
     fn handshake_under_load_needs_a_cookie() {
         const INITIATOR_ADDR: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-        for is_obfuscated in [false, true] {
-            println!("is obfuscated: {}", is_obfuscated);
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+            println!("obfuscation: {:?}", obfuscation);
             let (mut initiator, mut responder) =
-                create_two_tuns_with_responder_under_load(is_obfuscated);
+                create_two_tuns_with_responder_under_load(obfuscation);
             let mut dst = [0u8; HANDSHAKE_INIT_SZ as usize];
 
             let mut init = create_handshake_init(&mut initiator);
@@ -1114,7 +1115,11 @@ mod tests {
             };
             assert_eq!(cookie_reply.len(), COOKIE_REPLY_SZ as usize);
             let is_masked = Tunn::parse_incoming_packet(cookie_reply).is_err();
-            assert_eq!(is_masked, is_obfuscated, "wrong masking of a cookie reply");
+            let should_be_masked = obfuscation == Obfuscation::HeaderMask;
+            assert_eq!(
+                is_masked, should_be_masked,
+                "wrong masking of a cookie reply"
+            );
 
             let result = initiator.decapsulate(None, cookie_reply, &mut []);
             assert!(
@@ -1138,7 +1143,7 @@ mod tests {
 
     #[test]
     fn full_handshake_plus_timers() {
-        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake(false);
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake(Obfuscation::Off);
         // Time has not yet advanced so their is nothing to do
         assert!(matches!(my_tun.update_timers(&mut []), TunnResult::Done));
         assert!(matches!(their_tun.update_timers(&mut []), TunnResult::Done));
@@ -1148,7 +1153,7 @@ mod tests {
     #[test]
     fn no_handshake_if_no_keepalive() {
         // if no keepalive is set and no activity happens, expect silence
-        let (mut my_tun, _) = create_two_tuns(false);
+        let (mut my_tun, _) = create_two_tuns(Obfuscation::Off);
 
         let mut my_dst = [0u8; 1024];
         assert!(matches!(
@@ -1161,7 +1166,7 @@ mod tests {
     #[test]
     fn handshake_if_keepalive() {
         // if keepalive is set, then it should be a trigger for handshake
-        let (mut my_tun, _) = create_two_tuns(false);
+        let (mut my_tun, _) = create_two_tuns(Obfuscation::Off);
 
         my_tun.set_persistent_keepalive(25);
 
@@ -1178,7 +1183,7 @@ mod tests {
         // From the sender's perspective: failing to establish a
         // handshake for REKEY_ATTEMPT_TIME but having keepalive set
         // must force new handshake attempt instead of ceasing action.
-        let (mut my_tun, _) = create_two_tuns(false);
+        let (mut my_tun, _) = create_two_tuns(Obfuscation::Off);
 
         my_tun.set_persistent_keepalive(25);
 
@@ -1204,7 +1209,7 @@ mod tests {
         // From the sender's perspective: failing to establish a
         // handshake for REKEY_ATTEMPT_TIME with no keepalive set
         // should result in ceased attempts.
-        let (mut my_tun, _) = create_two_tuns(false);
+        let (mut my_tun, _) = create_two_tuns(Obfuscation::Off);
 
         // First lets trigger the handshake
         let mut my_dst = [0u8; 1024];
@@ -1235,7 +1240,7 @@ mod tests {
         // possible partially-completed handshake states and ephemeral keys.
         // <...>
 
-        let (mut my_tun, mut their_tun) = create_two_tuns(false);
+        let (mut my_tun, mut their_tun) = create_two_tuns(Obfuscation::Off);
 
         let mut my_dst = [0u8; 1024];
 
@@ -1268,7 +1273,7 @@ mod tests {
         // possible partially-completed handshake states and ephemeral keys.
         // <...>
 
-        let (mut my_tun, _) = create_two_tuns(false);
+        let (mut my_tun, _) = create_two_tuns(Obfuscation::Off);
 
         // Persistent-Keepalive value doesn't matter, while it's non zero
         my_tun.set_persistent_keepalive(25);
@@ -1291,7 +1296,7 @@ mod tests {
     #[test]
     #[cfg(feature = "mock-instant")]
     fn new_handshake_after_two_mins() {
-        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake(false);
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake(Obfuscation::Off);
         let mut my_dst = [0u8; 1024];
 
         // Advance time 1 second and "send" 1 packet so that we send a handshake
@@ -1315,7 +1320,7 @@ mod tests {
     #[test]
     #[cfg(feature = "mock-instant")]
     fn handshake_no_resp_rekey_timeout() {
-        let (mut my_tun, _their_tun) = create_two_tuns(false);
+        let (mut my_tun, _their_tun) = create_two_tuns(Obfuscation::Off);
 
         let init = create_handshake_init(&mut my_tun);
         let packet = Tunn::parse_incoming_packet(&init).unwrap();
@@ -1327,7 +1332,7 @@ mod tests {
 
     #[test]
     fn handshake_after_private_key_change() {
-        for is_obfuscated in [false, true] {
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
             let initiator_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
             let initiator_public_key = x25519_dalek::PublicKey::from(&initiator_key);
             let old_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
@@ -1341,7 +1346,7 @@ mod tests {
                 None,
                 1,
                 None,
-                is_obfuscated,
+                obfuscation,
             )
             .unwrap();
             responder
@@ -1355,7 +1360,7 @@ mod tests {
                 None,
                 2,
                 None,
-                is_obfuscated,
+                obfuscation,
             )
             .unwrap();
 
@@ -1367,8 +1372,8 @@ mod tests {
 
     #[test_log::test]
     fn one_ip_packet() {
-        for is_obfuscated in [false, true] {
-            let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake(is_obfuscated);
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+            let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake(obfuscation);
             let mut my_dst = [0u8; 1024];
             let mut their_dst = [0u8; 1024];
 
@@ -1395,7 +1400,7 @@ mod tests {
 
     #[test]
     fn one_ip_packet_from_responder() {
-        let (mut initiator, mut responder) = create_two_tuns_and_handshake(false);
+        let (mut initiator, mut responder) = create_two_tuns_and_handshake(Obfuscation::Off);
 
         let sent_packet = create_ipv4_udp_packet();
         let mut responder_dst = vec![0u8; message_data_len(sent_packet.len())];
@@ -1426,7 +1431,7 @@ mod tests {
         const MAX_PAYLOAD_SIZE: usize =
             TUNNEL_MTU - IPV4_MIN_HEADER_SIZE - etherparse::UdpHeader::LEN;
 
-        let (mut initiator, mut responder) = create_two_tuns_and_handshake(true);
+        let (mut initiator, mut responder) = create_two_tuns_and_handshake(Obfuscation::HeaderMask);
 
         let mut sent_by_initiator = vec![0u8; TRAFFIC_SIZE];
         let mut sent_by_responder = vec![0u8; TRAFFIC_SIZE];
@@ -1467,7 +1472,7 @@ mod tests {
 
     #[test]
     fn test_long_running_streams() {
-        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake(false);
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake(Obfuscation::Off);
         let mut my_dst = [0u8; 1500];
         let mut their_dst = [0u8; 1500];
 
@@ -1655,7 +1660,7 @@ mod tests {
 
     #[test]
     fn commit_rx_rejects_session_cleared_mid_flight() {
-        let (mut tun_a, mut tun_b) = create_two_tuns_and_handshake(false);
+        let (mut tun_a, mut tun_b) = create_two_tuns_and_handshake(Obfuscation::Off);
         let ip_packet = create_ipv4_udp_packet();
         let mut src_buf = vec![0; 2048];
         let mut dst_buf = vec![0; 2048];

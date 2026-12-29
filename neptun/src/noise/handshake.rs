@@ -4,7 +4,7 @@
 
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
 use crate::noise::errors::WireGuardError;
-use crate::noise::obfuscation::{mask_header, ObfuscationKey};
+use crate::noise::obfuscation::{mask_header, Obfuscation, ObfuscationKey};
 use crate::noise::session::Session;
 use crate::serialization::PubKey;
 #[cfg(not(feature = "mock-instant"))]
@@ -289,7 +289,8 @@ struct NoiseParams {
     sending_mac1_key: [u8; KEY_LEN],
     /// An optional preshared key
     preshared_key: Option<[u8; KEY_LEN]>,
-    /// TODO
+    obfuscation: Obfuscation,
+    /// A pre-computation of HASH(LABEL, peer_static_public), if obfuscation is on
     sending_obfuscation_key: Option<ObfuscationKey>,
 }
 
@@ -303,6 +304,7 @@ impl std::fmt::Debug for NoiseParams {
             .field("sending_mac1_key", &self.sending_mac1_key)
             // Secret key material: only whether one is set, never its bytes.
             .field("preshared_key", &self.preshared_key.map(|_| "<redacted>"))
+            .field("obfuscation", &self.obfuscation)
             .field("sending_obfuscation_key", &self.sending_obfuscation_key)
             .finish()
     }
@@ -435,16 +437,9 @@ impl NoiseParams {
         static_public: x25519::PublicKey,
         peer_static_public: x25519::PublicKey,
         preshared_key: Option<[u8; 32]>,
-        is_obfuscated: bool,
+        obfuscation: Obfuscation,
     ) -> Result<NoiseParams, WireGuardError> {
         let static_shared = static_private.diffie_hellman(&peer_static_public);
-
-        let sending_obfuscation_key = is_obfuscated.then(|| {
-            b2s_hash(
-                crate::noise::obfuscation::LABEL,
-                peer_static_public.as_bytes(),
-            )
-        });
 
         let initial_sending_mac_key = b2s_hash(LABEL_MAC1, peer_static_public.as_bytes());
 
@@ -455,7 +450,8 @@ impl NoiseParams {
             static_shared,
             sending_mac1_key: initial_sending_mac_key,
             preshared_key,
-            sending_obfuscation_key,
+            obfuscation,
+            sending_obfuscation_key: obfuscation.key(&peer_static_public),
         })
     }
 
@@ -484,14 +480,14 @@ impl Handshake {
         peer_static_public: x25519::PublicKey,
         global_idx: u32,
         preshared_key: Option<[u8; 32]>,
-        is_obfuscated: bool,
+        obfuscation: Obfuscation,
     ) -> Result<Handshake, WireGuardError> {
         let params = NoiseParams::new(
             static_private,
             static_public,
             peer_static_public,
             preshared_key,
-            is_obfuscated,
+            obfuscation,
         )?;
 
         Ok(Handshake {
@@ -526,8 +522,8 @@ impl Handshake {
         matches!(self.state, HandshakeState::Expired)
     }
 
-    pub(crate) fn is_obfuscated(&self) -> bool {
-        self.params.sending_obfuscation_key.is_some()
+    pub(crate) fn obfuscation(&self) -> Obfuscation {
+        self.params.obfuscation
     }
 
     pub(crate) fn unmask_cookie_reply(&self, packet: &mut [u8]) -> Result<(), WireGuardError> {
@@ -1086,7 +1082,7 @@ mod tests {
         const MAC2_SIZE: usize = 16;
         const COOKIE: [u8; 16] = [0x42; 16];
 
-        for is_obfuscated in [false, true] {
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
             let private_key = x25519::StaticSecret::random_from_rng(OsRng);
             let public_key = x25519::PublicKey::from(&private_key);
             let peer_private_key = x25519::StaticSecret::random_from_rng(OsRng);
@@ -1097,7 +1093,7 @@ mod tests {
                 peer_public_key,
                 0,
                 None,
-                is_obfuscated,
+                obfuscation,
             )
             .unwrap();
             handshake.cookies.write_cookie = Some(COOKIE);
@@ -1110,7 +1106,7 @@ mod tests {
 
             let (message, mac2) = packet.split_at(packet.len() - MAC2_SIZE);
             let expected_mac2 = b2s_keyed_mac_16(&COOKIE, message).unwrap();
-            assert_eq!(mac2, expected_mac2, "is obfuscated: {}", is_obfuscated);
+            assert_eq!(mac2, expected_mac2, "obfuscation: {:?}", obfuscation);
         }
     }
 }

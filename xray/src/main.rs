@@ -1,7 +1,7 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use clap::Parser;
-use neptun::noise::Tunn;
+use neptun::noise::{obfuscation::Obfuscation, Tunn};
 
 use color_eyre::eyre::Result as EyreResult;
 
@@ -65,7 +65,7 @@ async fn main() -> EyreResult<()> {
         None,
         123,
         None,
-        false,
+        Obfuscation::Off,
     )
     .map_err(|s| XRayError::UnexpectedTunnResult(s.to_owned()))?;
     let mut crypto_client = Client::new(CRYPTO_ADDR, Some(tunn), crypto_sock);
