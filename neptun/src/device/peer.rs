@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 use crate::device::modify_skt_buffer_size;
-use crate::device::{AllowedIps, Error, ExternalGuard, MakeExternalNeptun};
+use crate::device::{share_listen_port, AllowedIps, Error, ExternalGuard, MakeExternalNeptun};
 use crate::noise::Tunn;
 use crate::serialization::PubKey;
 
@@ -226,6 +226,8 @@ impl Peer {
         let udp_conn =
             socket2::Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
         udp_conn.set_reuse_address(true)?;
+        // Before the bind, since this socket joins the listen port
+        share_listen_port(&udp_conn)?;
         let bind_addr = if addr.is_ipv4() {
             SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into()
         } else {
