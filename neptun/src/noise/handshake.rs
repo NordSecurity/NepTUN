@@ -533,6 +533,17 @@ impl Handshake {
         mask_header(key, packet)
     }
 
+    pub(super) fn check_buffer(
+        &self,
+        buffer: &[u8],
+        message_len: usize,
+    ) -> Result<(), WireGuardError> {
+        if buffer.len() < message_len {
+            return Err(WireGuardError::DestinationBufferTooSmall);
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_cookie(&self) -> bool {
         self.cookies.write_cookie.is_some()
     }
@@ -566,6 +577,8 @@ impl Handshake {
         packet: HandshakeInit,
         dst: &'a mut [u8],
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
+        self.check_buffer(dst, super::HANDSHAKE_RESP_SZ as usize)?;
+
         // initiator.chaining_key = HASH(CONSTRUCTION)
         let mut chaining_key = INITIAL_CHAIN_KEY;
         // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
@@ -827,9 +840,7 @@ impl Handshake {
         &mut self,
         dst: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
-        if dst.len() < super::HANDSHAKE_INIT_SZ as usize {
-            return Err(WireGuardError::DestinationBufferTooSmall);
-        }
+        self.check_buffer(dst, super::HANDSHAKE_INIT_SZ as usize)?;
 
         let (message_type, rest) = dst.split_at_mut(4);
         let (sender_index, rest) = rest.split_at_mut(4);
@@ -911,10 +922,6 @@ impl Handshake {
         &mut self,
         dst: &'a mut [u8],
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
-        if dst.len() < super::HANDSHAKE_RESP_SZ as usize {
-            return Err(WireGuardError::DestinationBufferTooSmall);
-        }
-
         let state = std::mem::replace(&mut self.state, HandshakeState::None);
         let (mut chaining_key, mut hash, peer_ephemeral_public, peer_index) = match state {
             HandshakeState::InitReceived {

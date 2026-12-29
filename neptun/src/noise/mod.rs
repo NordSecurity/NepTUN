@@ -328,6 +328,12 @@ impl Tunn {
         src_len: usize,
         dst: &'a mut [u8],
     ) -> TunnResult<'a> {
+        if !self.handshake.is_in_progress() {
+            if let Err(e) = self.handshake.check_buffer(dst, HANDSHAKE_INIT_SZ as usize) {
+                return TunnResult::Err(e);
+            }
+        }
+
         if src_len.ne(&0) {
             match dst.get(DATA_OFFSET..src_len + DATA_OFFSET) {
                 Some(p) => self.queue_packet(p),
@@ -579,6 +585,7 @@ impl Tunn {
             remote_idx = p.sender_idx
         );
 
+        self.handshake.check_buffer(dst, message_data_len(0))?;
         let session = self.handshake.receive_handshake_response(p)?;
         // We received a valid handshake response
         // Increase the rx_bytes accordingly
@@ -1141,6 +1148,76 @@ mod tests {
 
             let keepalive = parse_handshake_resp(&mut initiator, response);
             parse_keepalive(&mut responder, &keepalive);
+        }
+    }
+
+    fn assert_smallest_buffer(
+        size: usize,
+        expected_error: WireGuardError,
+        mut send: impl FnMut(&mut [u8]) -> Result<(), WireGuardError>,
+    ) {
+        const ATTEMPTS: usize = 5;
+
+        let mut buffer = vec![0u8; size];
+        for _ in 0..ATTEMPTS {
+            let error = send(&mut buffer[..size - 1]).unwrap_err();
+            assert_eq!(format!("{error:?}"), format!("{expected_error:?}"));
+        }
+        send(&mut buffer).unwrap();
+    }
+
+    fn expect_packet(result: TunnResult) -> Result<Vec<u8>, WireGuardError> {
+        match result {
+            TunnResult::WriteToNetwork(packet) => Ok(packet.to_vec()),
+            TunnResult::Err(e) => Err(e),
+            result => panic!("Expected a packet, got {:?}.", result),
+        }
+    }
+
+    #[test]
+    fn too_small_buffer_is_always_an_error_and_changes_nothing() {
+        for obfuscation in [Obfuscation::Off, Obfuscation::HeaderMask] {
+            let (mut initiator, mut responder) = create_two_tuns(obfuscation);
+            let ip_packet = create_ipv4_udp_packet();
+
+            let mut init = Vec::new();
+            assert_smallest_buffer(
+                HANDSHAKE_INIT_SZ as usize,
+                WireGuardError::DestinationBufferTooSmall,
+                |dst| {
+                    init = expect_packet(initiator.encapsulate(&ip_packet, dst))?;
+                    Ok(())
+                },
+            );
+            assert_eq!(initiator.packet_queue.len(), 1);
+
+            let mut response = Vec::new();
+            assert_smallest_buffer(
+                HANDSHAKE_RESP_SZ as usize,
+                WireGuardError::DestinationBufferTooSmall,
+                |dst| {
+                    response = expect_packet(responder.decapsulate(None, &mut init.clone(), dst))?;
+                    Ok(())
+                },
+            );
+
+            assert_smallest_buffer(
+                message_data_len(0),
+                WireGuardError::DestinationBufferTooSmall,
+                |dst| {
+                    expect_packet(initiator.decapsulate(None, &mut response.clone(), dst))?;
+                    Ok(())
+                },
+            );
+
+            assert_smallest_buffer(
+                message_data_len(0),
+                WireGuardError::IncorrectPacketLength,
+                |dst| {
+                    expect_packet(initiator.encapsulate(&[], dst))?;
+                    Ok(())
+                },
+            );
         }
     }
 
