@@ -710,6 +710,8 @@ impl Device {
         }
 
         if let Some(peer) = self.peers.get(&pub_key) {
+            let _span = peer_span(pub_key);
+
             if let Some(endpoint) = endpoint {
                 peer.set_endpoint(endpoint);
             }
@@ -819,6 +821,7 @@ impl Device {
         let iface = Arc::new(tun.set_non_blocking()?);
         let mtu = iface.mtu()?;
         let supported_ciphers = hardware_supported_ciphers();
+        tracing::info!("Ciphers supported by the device: {:?}", supported_ciphers);
         Self::new_with_iface(iface, mtu, config, supported_ciphers)
     }
 

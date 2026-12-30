@@ -723,11 +723,12 @@ impl Tunn {
     ) -> Result<TunnResult<'a>, WireGuardError> {
         tracing::debug!(
             message = "Received handshake_initiation",
-            remote_idx = p.sender_idx
+            remote_idx = p.sender_idx,
+            cipher = ?p.cipher,
         );
 
         if p.cipher != self.cipher {
-            tracing::debug!(message = "Cipher mismatch", offered = ?p.cipher, selected = ?self.cipher);
+            tracing::debug!(message = "Cipher mismatch", received = ?p.cipher, selected = ?self.cipher);
             return Err(WireGuardError::InvalidPacket);
         }
 
@@ -828,7 +829,11 @@ impl Tunn {
                 >= self.timers.session_timers[cur_idx % N_SESSIONS]
         {
             self.current = new_idx;
-            tracing::debug!(message = "New session", session = new_idx);
+            tracing::debug!(
+                message = "New session",
+                session = new_idx,
+                cipher = ?self.current_session_cipher(),
+            );
         }
     }
 
@@ -861,7 +866,10 @@ impl Tunn {
 
         match self.handshake.format_handshake_initiation(dst, self.cipher) {
             Ok(packet) => {
-                tracing::debug!("Sending handshake_initiation");
+                tracing::debug!(
+                    message = "Sending handshake_initiation",
+                    cipher = ?self.cipher,
+                );
 
                 if starting_new_handshake {
                     self.timer_tick(TimerName::TimeLastHandshakeStarted);
@@ -911,6 +919,11 @@ impl Tunn {
 
     pub(crate) fn set_cipher(&mut self, cipher: Cipher) {
         if self.cipher != cipher {
+            tracing::info!(
+                message = "Selected cipher changed",
+                from = ?self.cipher,
+                to = ?cipher,
+            );
             self.cipher = cipher;
             self.sessions.fill(None);
             self.handshake.clear_in_progress();

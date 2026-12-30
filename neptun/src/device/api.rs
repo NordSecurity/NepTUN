@@ -391,7 +391,7 @@ fn api_set_peer<R: Read>(
                         .split(',')
                         .map(|s| {
                             s.parse::<Cipher>().map_err(|_| {
-                                tracing::debug!(message = "Unsupported cipher", cipher = s);
+                                tracing::warn!(message = "Unsupported cipher", cipher = s);
                             })
                         })
                         .collect();

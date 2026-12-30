@@ -319,9 +319,16 @@ impl Peer {
     ) {
         // ensure the default cipher is always in the set
         ciphers.insert(Cipher::ChaCha20Poly1305);
-        self.tunnel
-            .lock()
-            .set_cipher(cipher::select_cipher(&ciphers, device_supported));
+        let selected_cipher = cipher::select_cipher(&ciphers, device_supported);
+
+        tracing::debug!(
+            message = "Cipher selection for the tunnel",
+            device_supported = ?device_supported,
+            peer_supported = ?ciphers,
+            selected_cipher = ?selected_cipher,
+        );
+
+        self.tunnel.lock().set_cipher(selected_cipher);
         *self.supported_ciphers.write() = ciphers;
     }
 
