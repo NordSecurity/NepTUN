@@ -2,6 +2,9 @@
 // Copyright (c) 2019-2024 Cloudflare, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
+mod aead;
+
+pub(crate) mod cipher;
 pub mod errors;
 pub mod handshake;
 pub mod rate_limiter;
@@ -12,6 +15,7 @@ mod timers;
 
 use session::DATA_OFFSET;
 
+use crate::noise::cipher::Cipher;
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::Handshake;
 use crate::noise::rate_limiter::RateLimiter;
@@ -77,13 +81,14 @@ pub struct Tunn {
     rate_limiter: Arc<RateLimiter>,
 
     pub peer_static_public: x25519_dalek::PublicKey,
+    /// Cipher suite to be used for the tunnel's encryption
+    cipher: Cipher,
 }
 
-type MessageType = u32;
-const HANDSHAKE_INIT: MessageType = 1;
-const HANDSHAKE_RESP: MessageType = 2;
-const COOKIE_REPLY: MessageType = 3;
-const DATA: MessageType = 4;
+const HANDSHAKE_INIT: u8 = 1;
+const HANDSHAKE_RESP: u8 = 2;
+const COOKIE_REPLY: u8 = 3;
+const DATA: u8 = 4;
 
 pub const HANDSHAKE_INIT_SZ: u64 = 148;
 pub const HANDSHAKE_RESP_SZ: u64 = 92;
@@ -92,6 +97,7 @@ const DATA_OVERHEAD_SZ: u64 = 32;
 
 #[derive(Debug)]
 pub struct HandshakeInit<'a> {
+    cipher: Cipher,
     sender_idx: u32,
     unencrypted_ephemeral: &'a [u8; 32],
     encrypted_static: &'a [u8],
@@ -297,49 +303,59 @@ impl Tunn {
             return Err(WireGuardError::InvalidPacket);
         }
 
-        // Checks the type, as well as the reserved zero fields
-        let packet_type = u32::from_le_bytes(src[0..4].try_into().map_err(|e| {
+        // Checks the type, the reserved zero fields, and the cipher id
+        let message_header: [u8; 4] = src[..4].try_into().map_err(|e| {
             tracing::error!("Error getting packet type {}", e);
             WireGuardError::InvalidPacket
-        })?);
+        })?;
 
-        Ok(match (packet_type, src.len() as u64) {
-            (HANDSHAKE_INIT, HANDSHAKE_INIT_SZ) => Packet::HandshakeInit(HandshakeInit {
-                sender_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
-                    tracing::error!("Error getting HANDSHAKE_INIT sender_idx {}", e);
-                    WireGuardError::InvalidPacket
-                })?),
-                unencrypted_ephemeral: src[8..40].try_into().map_err(|e| {
-                    tracing::error!("Error getting HANDSHAKE_INIT unencrypted_ephemeral {}", e);
-                    WireGuardError::InvalidPacket
-                })?,
-                encrypted_static: &src[40..88],
-                encrypted_timestamp: &src[88..116],
-            }),
-            (HANDSHAKE_RESP, HANDSHAKE_RESP_SZ) => Packet::HandshakeResponse(HandshakeResponse {
-                sender_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
-                    tracing::error!("Error getting HANDSHAKE_RESP sender_idx {}", e);
-                    WireGuardError::InvalidPacket
-                })?),
-                receiver_idx: u32::from_le_bytes(src[8..12].try_into().map_err(|e| {
-                    tracing::error!("Error getting HANDSHAKE_RESP receiver_idx {}", e);
-                    WireGuardError::InvalidPacket
-                })?),
-                unencrypted_ephemeral: src[12..44].try_into().map_err(|e| {
-                    tracing::error!("Error getting HANDSHAKE_RESP unencrypted_ephemeral {}", e);
-                    WireGuardError::InvalidPacket
-                })?,
-                encrypted_nothing: &src[44..60],
-            }),
-            (COOKIE_REPLY, COOKIE_REPLY_SZ) => Packet::PacketCookieReply(PacketCookieReply {
-                receiver_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
-                    tracing::error!("Error getting COOKIE_REPLY receiver_idx {}", e);
-                    WireGuardError::InvalidPacket
-                })?),
-                nonce: &src[8..32],
-                encrypted_cookie: &src[32..64],
-            }),
-            (DATA, DATA_OVERHEAD_SZ..=u64::MAX) => Packet::PacketData(PacketData {
+        Ok(match (message_header, src.len() as u64) {
+            ([HANDSHAKE_INIT, 0, 0, cipher_id], HANDSHAKE_INIT_SZ) => {
+                Packet::HandshakeInit(HandshakeInit {
+                    cipher: Cipher::try_from(cipher_id).map_err(|_| {
+                        tracing::debug!(message = "Unknown cipher id", cipher_id);
+                        WireGuardError::InvalidPacket
+                    })?,
+                    sender_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
+                        tracing::error!("Error getting HANDSHAKE_INIT sender_idx {}", e);
+                        WireGuardError::InvalidPacket
+                    })?),
+                    unencrypted_ephemeral: src[8..40].try_into().map_err(|e| {
+                        tracing::error!("Error getting HANDSHAKE_INIT unencrypted_ephemeral {}", e);
+                        WireGuardError::InvalidPacket
+                    })?,
+                    encrypted_static: &src[40..88],
+                    encrypted_timestamp: &src[88..116],
+                })
+            }
+            ([HANDSHAKE_RESP, 0, 0, 0], HANDSHAKE_RESP_SZ) => {
+                Packet::HandshakeResponse(HandshakeResponse {
+                    sender_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
+                        tracing::error!("Error getting HANDSHAKE_RESP sender_idx {}", e);
+                        WireGuardError::InvalidPacket
+                    })?),
+                    receiver_idx: u32::from_le_bytes(src[8..12].try_into().map_err(|e| {
+                        tracing::error!("Error getting HANDSHAKE_RESP receiver_idx {}", e);
+                        WireGuardError::InvalidPacket
+                    })?),
+                    unencrypted_ephemeral: src[12..44].try_into().map_err(|e| {
+                        tracing::error!("Error getting HANDSHAKE_RESP unencrypted_ephemeral {}", e);
+                        WireGuardError::InvalidPacket
+                    })?,
+                    encrypted_nothing: &src[44..60],
+                })
+            }
+            ([COOKIE_REPLY, 0, 0, 0], COOKIE_REPLY_SZ) => {
+                Packet::PacketCookieReply(PacketCookieReply {
+                    receiver_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
+                        tracing::error!("Error getting COOKIE_REPLY receiver_idx {}", e);
+                        WireGuardError::InvalidPacket
+                    })?),
+                    nonce: &src[8..32],
+                    encrypted_cookie: &src[32..64],
+                })
+            }
+            ([DATA, 0, 0, 0], DATA_OVERHEAD_SZ..=u64::MAX) => Packet::PacketData(PacketData {
                 receiver_idx: u32::from_le_bytes(src[4..8].try_into().map_err(|e| {
                     tracing::error!("Error getting DATA receiver_idx {}", e);
                     WireGuardError::InvalidPacket
@@ -402,6 +418,8 @@ impl Tunn {
             rate_limiter: rate_limiter.unwrap_or_else(|| {
                 Arc::new(RateLimiter::new(&static_public, PEER_HANDSHAKE_RATE_LIMIT))
             }),
+
+            cipher: Cipher::ChaCha20Poly1305,
         };
 
         Ok(tunn)
@@ -424,6 +442,10 @@ impl Tunn {
         self.sessions[session.local_index() % N_SESSIONS]
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(s, session))
+    }
+
+    pub(crate) fn current_session_cipher(&self) -> Option<Cipher> {
+        self.current_session().map(|s| s.cipher())
     }
 
     /// The no-session path
@@ -701,8 +723,14 @@ impl Tunn {
     ) -> Result<TunnResult<'a>, WireGuardError> {
         tracing::debug!(
             message = "Received handshake_initiation",
-            remote_idx = p.sender_idx
+            remote_idx = p.sender_idx,
+            cipher = ?p.cipher,
         );
+
+        if p.cipher != self.cipher {
+            tracing::debug!(message = "Cipher mismatch", received = ?p.cipher, selected = ?self.cipher);
+            return Err(WireGuardError::InvalidPacket);
+        }
 
         let (packet, session) = self.handshake.receive_handshake_initialization(p, dst)?;
 
@@ -801,7 +829,11 @@ impl Tunn {
                 >= self.timers.session_timers[cur_idx % N_SESSIONS]
         {
             self.current = new_idx;
-            tracing::debug!(message = "New session", session = new_idx);
+            tracing::debug!(
+                message = "New session",
+                session = new_idx,
+                cipher = ?self.current_session_cipher(),
+            );
         }
     }
 
@@ -832,9 +864,12 @@ impl Tunn {
 
         let starting_new_handshake = !self.handshake.is_in_progress();
 
-        match self.handshake.format_handshake_initiation(dst) {
+        match self.handshake.format_handshake_initiation(dst, self.cipher) {
             Ok(packet) => {
-                tracing::debug!("Sending handshake_initiation");
+                tracing::debug!(
+                    message = "Sending handshake_initiation",
+                    cipher = ?self.cipher,
+                );
 
                 if starting_new_handshake {
                     self.timer_tick(TimerName::TimeLastHandshakeStarted);
@@ -880,6 +915,19 @@ impl Tunn {
 
     fn dequeue_packet(&mut self) -> Option<Vec<u8>> {
         self.packet_queue.pop_front()
+    }
+
+    pub(crate) fn set_cipher(&mut self, cipher: Cipher) {
+        if self.cipher != cipher {
+            tracing::info!(
+                message = "Selected cipher changed",
+                from = ?self.cipher,
+                to = ?cipher,
+            );
+            self.cipher = cipher;
+            self.sessions.fill(None);
+            self.handshake.clear_in_progress();
+        }
     }
 
     fn estimate_loss(&self) -> f32 {
@@ -1894,5 +1942,122 @@ mod tests {
             rx_before,
             "Rx bytes should not grow for a malformed packet."
         );
+    }
+
+    #[test]
+    fn setting_same_cipher_keeps_sessions() {
+        let (mut tun_a, mut tun_b) = create_two_tuns_and_handshake();
+        let encrypted = encrypt(&mut tun_a, &create_ipv4_udp_packet());
+
+        // tunnel started with the default ChaCha20-Poly1305, so the cipher doesn't change
+        tun_b.set_cipher(Cipher::ChaCha20Poly1305);
+
+        assert!(tun_b.begin_rx(data_packet(&encrypted)).is_ok());
+    }
+
+    #[test]
+    fn changing_cipher_clears_sessions() {
+        let (mut tun_a, mut tun_b) = create_two_tuns_and_handshake();
+        let encrypted = encrypt(&mut tun_a, &create_ipv4_udp_packet());
+
+        // tunnel started with the default ChaCha20-Poly1305
+        tun_b.set_cipher(Cipher::Aegis256);
+
+        assert!(matches!(
+            tun_b.begin_rx(data_packet(&encrypted)),
+            Err(WireGuardError::NoCurrentSession)
+        ));
+    }
+
+    #[test]
+    fn changing_cipher_drops_handshake_currently_in_flight() {
+        let (mut tun_a, mut tun_b) = create_two_tuns();
+        let init = create_handshake_init(&mut tun_a);
+        let resp = create_handshake_response(&mut tun_b, &init);
+
+        // tunnel started with the default ChaCha20-Poly1305
+        tun_a.set_cipher(Cipher::Aegis256);
+
+        let mut dst = vec![0u8; 2048];
+        assert!(matches!(
+            tun_a.decapsulate(None, &resp, &mut dst),
+            TunnResult::Err(WireGuardError::UnexpectedPacket)
+        ));
+    }
+
+    fn assert_packet_delivered(sender: &mut Tunn, receiver: &mut Tunn) {
+        let packet = create_ipv4_udp_packet();
+        let encrypted = encrypt(sender, &packet);
+        let mut dst = vec![0u8; 2048];
+        let TunnResult::WriteToTunnel(received, _) =
+            receiver.decapsulate(None, &encrypted, &mut dst)
+        else {
+            panic!("expected a packet for the tunnel");
+        };
+        assert_eq!(packet, received);
+    }
+
+    fn assert_handshake_and_transport_data(cipher: Cipher) {
+        let (mut tun_a, mut tun_b) = create_two_tuns();
+        tun_a.set_cipher(cipher);
+        tun_b.set_cipher(cipher);
+
+        let init = create_handshake_init(&mut tun_a);
+        let resp = create_handshake_response(&mut tun_b, &init);
+        let keepalive = parse_handshake_resp(&mut tun_a, &resp);
+        parse_keepalive(&mut tun_b, &keepalive);
+
+        assert_eq!(tun_a.current_session_cipher(), Some(cipher));
+        assert_eq!(tun_b.current_session_cipher(), Some(cipher));
+
+        assert_packet_delivered(&mut tun_a, &mut tun_b);
+        assert_packet_delivered(&mut tun_b, &mut tun_a);
+    }
+
+    #[test]
+    fn test_chacha20poly1305_handshake_and_transport_data() {
+        assert_handshake_and_transport_data(Cipher::ChaCha20Poly1305);
+    }
+
+    #[test]
+    fn test_aegis256_handshake_and_transport_data() {
+        assert_handshake_and_transport_data(Cipher::Aegis256);
+    }
+
+    #[test]
+    fn test_aegis256x2_handshake_and_transport_data() {
+        assert_handshake_and_transport_data(Cipher::Aegis256X2);
+    }
+
+    #[test]
+    fn test_aegis256x4_handshake_and_transport_data() {
+        assert_handshake_and_transport_data(Cipher::Aegis256X4);
+    }
+
+    #[test]
+    fn initiation_with_unknown_cipher_id_is_rejected() {
+        let (mut tun_a, mut tun_b) = create_two_tuns();
+        let mut init = create_handshake_init(&mut tun_a);
+        init[3] = 0xff;
+
+        let mut dst = vec![0u8; 2048];
+        assert!(matches!(
+            tun_b.decapsulate(None, &init, &mut dst),
+            TunnResult::Err(WireGuardError::InvalidPacket)
+        ));
+    }
+
+    #[test]
+    fn responder_rejects_initiation_with_different_cipher() {
+        let (mut tun_a, mut tun_b) = create_two_tuns();
+        // tun_a initiates with the default ChaCha20-Poly1305
+        tun_b.set_cipher(Cipher::Aegis256);
+        let init = create_handshake_init(&mut tun_a);
+
+        let mut dst = vec![0u8; 2048];
+        assert!(matches!(
+            tun_b.decapsulate(None, &init, &mut dst),
+            TunnResult::Err(WireGuardError::InvalidPacket)
+        ));
     }
 }

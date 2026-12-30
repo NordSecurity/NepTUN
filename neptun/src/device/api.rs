@@ -6,6 +6,7 @@ use super::dev_lock::LockReadGuard;
 use super::drop_privileges::get_saved_ids;
 use super::{AllowedIP, Device, Error, SocketAddr};
 use crate::device::Action;
+use crate::noise::cipher::Cipher;
 use crate::serialization::KeyBytes;
 use crate::x25519;
 use hex::encode as encode_hex;
@@ -159,11 +160,12 @@ fn api_get<R: Read, W: Write>(
     }
 
     for (k, peer) in d.peers.iter() {
-        let (keepalive, last_handshake_time, stats) = {
+        let (keepalive, last_handshake_time, current_session_cipher, stats) = {
             let tun = peer.tunnel.lock();
             (
                 tun.persistent_keepalive(),
                 tun.last_handshake_time(),
+                tun.current_session_cipher(),
                 tun.stats(),
             )
         };
@@ -184,6 +186,17 @@ fn api_get<R: Read, W: Write>(
 
         for AllowedIP { addr, cidr } in peer.allowed_ips() {
             writeln!(writer, "allowed_ip={}/{}", addr, cidr);
+        }
+
+        let ciphers: Vec<&str> = peer
+            .supported_ciphers()
+            .iter()
+            .map(|c| c.as_str())
+            .collect();
+        writeln!(writer, "supported_ciphers={}", ciphers.join(","));
+
+        if let Some(selected_cipher) = current_session_cipher {
+            writeln!(writer, "selected_cipher={}", selected_cipher.as_str());
         }
 
         if let Some(last_handshake_time) = last_handshake_time {
@@ -317,6 +330,7 @@ fn api_set_peer<R: Read>(
     let mut public_key = pub_key;
     let mut preshared_key = None;
     let mut allowed_ips: Vec<AllowedIP> = vec![];
+    let mut supported_ciphers = None;
     while reader.read_line(&mut cmd).is_ok() {
         cmd.pop(); // remove newline if any
         if cmd.is_empty() {
@@ -327,10 +341,11 @@ fn api_set_peer<R: Read>(
                 replace_ips,
                 endpoint,
                 allowed_ips.as_slice(),
+                supported_ciphers,
                 keepalive,
                 preshared_key,
             );
-            allowed_ips.clear(); //clear the vector content after update
+            allowed_ips.clear(); // clear the vector content after update
             return res.and(Ok(0)).unwrap_or(EINVAL);
         }
         {
@@ -371,6 +386,20 @@ fn api_set_peer<R: Read>(
                     Ok(ip) => allowed_ips.push(ip),
                     Err(_) => return EINVAL,
                 },
+                "supported_ciphers" => {
+                    let parsed = val
+                        .split(',')
+                        .map(|s| {
+                            s.parse::<Cipher>().map_err(|_| {
+                                tracing::warn!(message = "Unsupported cipher", cipher = s);
+                            })
+                        })
+                        .collect();
+                    match parsed {
+                        Ok(ciphers) => supported_ciphers = Some(ciphers),
+                        Err(_) => return EINVAL,
+                    }
+                }
                 "public_key" => {
                     // Indicates a new peer section. Commit changes for current peer, and continue to next peer
                     let res = d.update_peer(
@@ -380,6 +409,7 @@ fn api_set_peer<R: Read>(
                         replace_ips,
                         endpoint,
                         allowed_ips.as_slice(),
+                        supported_ciphers.take(),
                         keepalive,
                         preshared_key,
                     );
@@ -392,7 +422,7 @@ fn api_set_peer<R: Read>(
                     preshared_key = None;
                     remove = false;
                     update_only = false; // Reset update only
-                    allowed_ips.clear(); //clear the vector content after update
+                    allowed_ips.clear(); // clear the vector content after update
                     match val.parse::<KeyBytes>() {
                         Ok(key_bytes) => public_key = (*key_bytes.get_bytes()).into(),
                         Err(_) => return EINVAL,

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
+use crate::noise::aead::{AeadKey, KEY_LEN, TAG_BYTES};
+use crate::noise::cipher::Cipher;
 use crate::noise::errors::WireGuardError;
 use crate::noise::session::Session;
 use crate::serialization::PubKey;
@@ -14,9 +16,8 @@ use blake2::digest::consts::{U16, U24};
 use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::XChaCha20Poly1305;
-use rand_core::OsRng;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-use std::convert::TryInto;
+use rand_core::{CryptoRng, OsRng, RngCore};
+use std::convert::{TryFrom, TryInto};
 use std::time::{Duration, SystemTime};
 use subtle::ConstantTimeEq;
 
@@ -25,20 +26,76 @@ use mock_instant::thread_local::Instant;
 
 pub(crate) const LABEL_MAC1: &[u8; 8] = b"mac1----";
 pub(crate) const LABEL_COOKIE: &[u8; 8] = b"cookie--";
-const KEY_LEN: usize = 32;
+
 const TIMESTAMP_LEN: usize = 12;
 
 // initiator.chaining_key = HASH(CONSTRUCTION)
-const INITIAL_CHAIN_KEY: [u8; KEY_LEN] = [
+const CHACHA20_POLY1305_INITIAL_CHAIN_KEY: [u8; KEY_LEN] = [
     96, 226, 109, 174, 243, 39, 239, 192, 46, 195, 53, 226, 160, 37, 210, 208, 22, 235, 66, 6, 248,
     114, 119, 245, 45, 56, 209, 152, 139, 120, 205, 54,
 ];
 
 // initiator.chaining_hash = HASH(initiator.chaining_key || IDENTIFIER)
-const INITIAL_CHAIN_HASH: [u8; KEY_LEN] = [
+const CHACHA20_POLY1305_INITIAL_CHAIN_HASH: [u8; KEY_LEN] = [
     34, 17, 179, 97, 8, 26, 197, 102, 105, 18, 67, 219, 69, 138, 213, 50, 45, 156, 108, 102, 34,
     147, 232, 183, 14, 225, 156, 101, 186, 7, 158, 243,
 ];
+
+// initiator.chaining_key = HASH(CONSTRUCTION)
+const AEGIS256_INITIAL_CHAIN_KEY: [u8; KEY_LEN] = [
+    59, 204, 121, 249, 154, 15, 94, 120, 143, 89, 37, 94, 48, 31, 250, 248, 141, 232, 146, 150,
+    212, 227, 172, 200, 66, 45, 71, 225, 142, 199, 61, 186,
+];
+
+// initiator.chaining_hash = HASH(initiator.chaining_key || IDENTIFIER)
+const AEGIS256_INITIAL_CHAIN_HASH: [u8; KEY_LEN] = [
+    36, 176, 214, 151, 97, 139, 221, 178, 66, 93, 179, 31, 180, 46, 218, 159, 125, 116, 40, 2, 202,
+    250, 168, 88, 2, 58, 195, 80, 61, 17, 104, 138,
+];
+
+// initiator.chaining_key = HASH(CONSTRUCTION)
+const AEGIS256X2_INITIAL_CHAIN_KEY: [u8; KEY_LEN] = [
+    103, 231, 105, 60, 234, 28, 162, 135, 10, 247, 152, 132, 136, 160, 239, 0, 167, 101, 213, 118,
+    82, 184, 140, 94, 196, 220, 74, 134, 253, 181, 2, 168,
+];
+
+// initiator.chaining_hash = HASH(initiator.chaining_key || IDENTIFIER)
+const AEGIS256X2_INITIAL_CHAIN_HASH: [u8; KEY_LEN] = [
+    132, 239, 177, 7, 19, 71, 217, 148, 160, 131, 164, 105, 107, 66, 224, 2, 167, 211, 149, 145,
+    207, 223, 81, 240, 64, 201, 234, 96, 62, 162, 66, 229,
+];
+
+// initiator.chaining_key = HASH(CONSTRUCTION)
+const AEGIS256X4_INITIAL_CHAIN_KEY: [u8; KEY_LEN] = [
+    82, 144, 94, 212, 167, 17, 28, 105, 250, 55, 63, 128, 4, 125, 245, 195, 104, 247, 76, 87, 216,
+    40, 193, 176, 84, 81, 184, 63, 46, 86, 12, 160,
+];
+
+// initiator.chaining_hash = HASH(initiator.chaining_key || IDENTIFIER)
+const AEGIS256X4_INITIAL_CHAIN_HASH: [u8; KEY_LEN] = [
+    226, 62, 11, 218, 86, 5, 172, 91, 138, 151, 131, 249, 76, 224, 107, 76, 254, 227, 33, 91, 188,
+    164, 111, 23, 82, 85, 45, 118, 237, 237, 149, 240,
+];
+
+impl Cipher {
+    fn initial_chain_key(self) -> [u8; KEY_LEN] {
+        match self {
+            Cipher::ChaCha20Poly1305 => CHACHA20_POLY1305_INITIAL_CHAIN_KEY,
+            Cipher::Aegis256 => AEGIS256_INITIAL_CHAIN_KEY,
+            Cipher::Aegis256X2 => AEGIS256X2_INITIAL_CHAIN_KEY,
+            Cipher::Aegis256X4 => AEGIS256X4_INITIAL_CHAIN_KEY,
+        }
+    }
+
+    fn initial_chain_hash(self) -> [u8; KEY_LEN] {
+        match self {
+            Cipher::ChaCha20Poly1305 => CHACHA20_POLY1305_INITIAL_CHAIN_HASH,
+            Cipher::Aegis256 => AEGIS256_INITIAL_CHAIN_HASH,
+            Cipher::Aegis256X2 => AEGIS256X2_INITIAL_CHAIN_HASH,
+            Cipher::Aegis256X4 => AEGIS256X4_INITIAL_CHAIN_HASH,
+        }
+    }
+}
 
 #[inline]
 pub(crate) fn b2s_hash(data1: &[u8], data2: &[u8]) -> [u8; 32] {
@@ -102,99 +159,38 @@ pub(crate) fn b2s_mac_24(key: &[u8], data1: &[u8]) -> Result<[u8; 24], WireGuard
 }
 
 #[inline]
-/// This wrapper involves an extra copy and MAY BE SLOWER
-fn aead_chacha20_seal(
+fn aead_seal(
+    cipher: Cipher,
     ciphertext: &mut [u8],
-    key: &[u8],
+    key: &[u8; KEY_LEN],
     counter: u64,
     data: &[u8],
     aad: &[u8],
 ) -> Result<(), WireGuardError> {
-    let mut nonce: [u8; 12] = [0; 12];
-    nonce
-        .get_mut(4..12)
-        .ok_or(WireGuardError::InvalidIndex)?
-        .copy_from_slice(&counter.to_le_bytes());
-
-    aead_chacha20_seal_inner(ciphertext, key, nonce, data, aad)
-        .map_err(|_| WireGuardError::InvalidAeadTag)?;
-    Ok(())
-}
-
-#[inline]
-fn aead_chacha20_seal_inner(
-    ciphertext: &mut [u8],
-    key: &[u8],
-    nonce: [u8; 12],
-    data: &[u8],
-    aad: &[u8],
-) -> Result<(), WireGuardError> {
-    let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, key).map_err(|e| {
-        tracing::error!("Error getting key {}", e);
-        WireGuardError::RingUnspecifiedError
-    })?);
-
-    let (ciphertext_part, tag_part) = ciphertext
+    let (in_out, tag) = ciphertext
         .split_at_mut_checked(data.len())
+        .and_then(|(c, t)| Some((c, <&mut [u8; TAG_BYTES]>::try_from(t).ok()?)))
         .ok_or(WireGuardError::InvalidLength)?;
-    ciphertext_part.copy_from_slice(data);
-
-    let tag = key
-        .seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(aad),
-            ciphertext_part,
-        )
-        .map_err(|_| WireGuardError::RingUnspecifiedError)?;
-
-    tag_part.copy_from_slice(tag.as_ref());
+    in_out.copy_from_slice(data);
+    *tag = AeadKey::new(cipher, *key)?.seal_in_place(counter, aad, in_out)?;
     Ok(())
 }
 
 #[inline]
-/// This wrapper involves an extra copy and MAY BE SLOWER
-fn aead_chacha20_open(
+fn aead_open(
+    cipher: Cipher,
     buffer: &mut [u8],
-    key: &[u8],
+    key: &[u8; KEY_LEN],
     counter: u64,
     data: &[u8],
     aad: &[u8],
 ) -> Result<(), WireGuardError> {
-    let mut nonce: [u8; 12] = [0; 12];
-    nonce
-        .get_mut(4..12)
-        .ok_or(WireGuardError::InvalidIndex)?
-        .copy_from_slice(&counter.to_le_bytes());
-
-    aead_chacha20_open_inner(buffer, key, nonce, data, aad)
-        .map_err(|_| WireGuardError::InvalidAeadTag)?;
-    Ok(())
-}
-
-#[inline]
-fn aead_chacha20_open_inner(
-    buffer: &mut [u8],
-    key: &[u8],
-    nonce: [u8; 12],
-    data: &[u8],
-    aad: &[u8],
-) -> Result<(), ring::error::Unspecified> {
-    let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, key).map_err(|e| {
-        tracing::error!("Error getting key {}", e);
-        ring::error::Unspecified
-    })?);
-
-    let mut inner_buffer = data.to_owned();
-
-    let plaintext = key.open_in_place(
-        Nonce::assume_unique_for_key(nonce),
-        Aad::from(aad),
-        &mut inner_buffer,
-    )?;
-
-    buffer.copy_from_slice(plaintext);
-
-    Ok(())
+    let (ciphertext, tag) = data
+        .split_at_checked(buffer.len())
+        .and_then(|(c, t)| Some((c, <&[u8; TAG_BYTES]>::try_from(t).ok()?)))
+        .ok_or(WireGuardError::InvalidLength)?;
+    buffer.copy_from_slice(ciphertext);
+    AeadKey::new(cipher, *key)?.open_in_place(counter, aad, buffer, tag)
 }
 
 #[derive(Debug)]
@@ -310,6 +306,7 @@ struct HandshakeInitSentState {
     chaining_key: [u8; KEY_LEN],
     ephemeral_private: x25519::ReusableSecret,
     time_sent: Instant,
+    cipher: Cipher,
 }
 
 impl std::fmt::Debug for HandshakeInitSentState {
@@ -320,6 +317,7 @@ impl std::fmt::Debug for HandshakeInitSentState {
             .field("chaining_key", &self.chaining_key)
             .field("ephemeral_private", &"<redacted>")
             .field("time_sent", &self.time_sent)
+            .field("cipher", &self.cipher)
             .finish()
     }
 }
@@ -336,6 +334,7 @@ enum HandshakeState {
         chaining_key: [u8; KEY_LEN],
         peer_ephemeral_public: x25519::PublicKey,
         peer_index: u32,
+        cipher: Cipher,
     },
     /// Handshake was established too long ago (implies no handshake is in progress)
     Expired,
@@ -386,9 +385,9 @@ pub fn parse_handshake_anon(
 ) -> Result<HalfHandshake, WireGuardError> {
     let peer_index = packet.sender_idx;
     // initiator.chaining_key = HASH(CONSTRUCTION)
-    let mut chaining_key = INITIAL_CHAIN_KEY;
+    let mut chaining_key = packet.cipher.initial_chain_key();
     // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
-    let mut hash = INITIAL_CHAIN_HASH;
+    let mut hash = packet.cipher.initial_chain_hash();
     hash = b2s_hash(&hash, static_public.as_bytes());
     // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
     let peer_ephemeral_public = x25519::PublicKey::from(*packet.unencrypted_ephemeral);
@@ -410,7 +409,8 @@ pub fn parse_handshake_anon(
 
     let mut peer_static_public = [0u8; KEY_LEN];
     // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
-    aead_chacha20_open(
+    aead_open(
+        packet.cipher,
         &mut peer_static_public,
         &key,
         0,
@@ -495,6 +495,11 @@ impl Handshake {
         !matches!(self.state, HandshakeState::None | HandshakeState::Expired)
     }
 
+    pub(crate) fn clear_in_progress(&mut self) {
+        self.previous = HandshakeState::None;
+        self.state = HandshakeState::None;
+    }
+
     pub(crate) fn timer(&self) -> Option<Instant> {
         match self.state {
             HandshakeState::InitSent(HandshakeInitSentState { time_sent, .. }) => Some(time_sent),
@@ -544,10 +549,19 @@ impl Handshake {
         packet: HandshakeInit,
         dst: &'a mut [u8],
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
+        self.receive_handshake_initialization_with(packet, dst, OsRng)
+    }
+
+    fn receive_handshake_initialization_with<'a>(
+        &mut self,
+        packet: HandshakeInit,
+        dst: &'a mut [u8],
+        rng: impl RngCore + CryptoRng,
+    ) -> Result<(&'a mut [u8], Session), WireGuardError> {
         // initiator.chaining_key = HASH(CONSTRUCTION)
-        let mut chaining_key = INITIAL_CHAIN_KEY;
+        let mut chaining_key = packet.cipher.initial_chain_key();
         // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
-        let mut hash = INITIAL_CHAIN_HASH;
+        let mut hash = packet.cipher.initial_chain_hash();
         hash = b2s_hash(&hash, self.params.static_public.as_bytes());
         // msg.sender_index = little_endian(initiator.sender_index)
         let peer_index = packet.sender_idx;
@@ -574,7 +588,8 @@ impl Handshake {
 
         let mut peer_static_public_decrypted = [0u8; KEY_LEN];
         // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
-        aead_chacha20_open(
+        aead_open(
+            packet.cipher,
             &mut peer_static_public_decrypted,
             &key,
             0,
@@ -602,7 +617,14 @@ impl Handshake {
         let key = b2s_hmac2(&temp, &chaining_key, &[0x02])?;
         // msg.encrypted_timestamp = AEAD(key, 0, TAI64N(), initiator.hash)
         let mut timestamp = [0u8; TIMESTAMP_LEN];
-        aead_chacha20_open(&mut timestamp, &key, 0, packet.encrypted_timestamp, &hash)?;
+        aead_open(
+            packet.cipher,
+            &mut timestamp,
+            &key,
+            0,
+            packet.encrypted_timestamp,
+            &hash,
+        )?;
 
         let timestamp = Tai64N::parse(&timestamp)?;
         if !timestamp.after(&self.last_handshake_timestamp) {
@@ -621,10 +643,11 @@ impl Handshake {
                 hash,
                 peer_ephemeral_public,
                 peer_index,
+                cipher: packet.cipher,
             },
         );
 
-        self.format_handshake_response(dst)
+        self.format_handshake_response(dst, rng)
     }
 
     pub(super) fn receive_handshake_response(
@@ -681,7 +704,14 @@ impl Handshake {
         // responder.hash = HASH(responder.hash || temp2)
         hash = b2s_hash(&hash, &temp2);
         // msg.encrypted_nothing = AEAD(key, 0, [empty], responder.hash)
-        aead_chacha20_open(&mut [], &key, 0, packet.encrypted_nothing, &hash)?;
+        aead_open(
+            state.cipher,
+            &mut [],
+            &key,
+            0,
+            packet.encrypted_nothing,
+            &hash,
+        )?;
 
         // responder.hash = HASH(responder.hash || msg.encrypted_nothing)
         // hash = b2s_hash(hash, buf[ENC_NOTHING_OFF..ENC_NOTHING_OFF + ENC_NOTHING_SZ]);
@@ -701,12 +731,14 @@ impl Handshake {
         let rtt_time = Instant::now().duration_since(state.time_sent);
         self.last_rtt = Some(rtt_time.as_millis() as u32);
 
+        let cipher = state.cipher;
+
         if is_previous {
             self.previous = HandshakeState::None;
         } else {
             self.state = HandshakeState::None;
         }
-        Session::new(local_index, peer_index, temp3, temp2)
+        Session::new(local_index, peer_index, temp3, temp2, cipher)
     }
 
     pub(super) fn receive_cookie_reply(
@@ -790,6 +822,18 @@ impl Handshake {
     pub(super) fn format_handshake_initiation<'a>(
         &mut self,
         dst: &'a mut [u8],
+        cipher: Cipher,
+    ) -> Result<&'a mut [u8], WireGuardError> {
+        let timestamp = self.stamper.stamp()?;
+        self.format_handshake_initiation_with(dst, cipher, OsRng, timestamp)
+    }
+
+    fn format_handshake_initiation_with<'a>(
+        &mut self,
+        dst: &'a mut [u8],
+        cipher: Cipher,
+        rng: impl RngCore + CryptoRng,
+        timestamp: [u8; TIMESTAMP_LEN],
     ) -> Result<&'a mut [u8], WireGuardError> {
         if dst.len() < super::HANDSHAKE_INIT_SZ as usize {
             return Err(WireGuardError::DestinationBufferTooSmall);
@@ -804,15 +848,15 @@ impl Handshake {
         let local_index = self.inc_index();
 
         // initiator.chaining_key = HASH(CONSTRUCTION)
-        let mut chaining_key = INITIAL_CHAIN_KEY;
+        let mut chaining_key = cipher.initial_chain_key();
         // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
-        let mut hash = INITIAL_CHAIN_HASH;
+        let mut hash = cipher.initial_chain_hash();
         hash = b2s_hash(&hash, self.params.peer_static_public.as_bytes());
         // initiator.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519::ReusableSecret::random_from_rng(OsRng);
+        let ephemeral_private = x25519::ReusableSecret::random_from_rng(rng);
         // msg.message_type = 1
-        // msg.reserved_zero = { 0, 0, 0 }
-        message_type.copy_from_slice(&super::HANDSHAKE_INIT.to_le_bytes());
+        // msg.reserved_zero_with_cipher_id = { 0, 0, cipher_id }
+        message_type.copy_from_slice(&[super::HANDSHAKE_INIT, 0, 0, cipher.wire_id()]);
         // msg.sender_index = little_endian(initiator.sender_index)
         sender_index.copy_from_slice(&local_index.to_le_bytes());
         // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
@@ -831,7 +875,8 @@ impl Handshake {
         // key = HMAC(temp, initiator.chaining_key || 0x2)
         let key = b2s_hmac2(&temp, &chaining_key, &[0x02])?;
         // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
-        aead_chacha20_seal(
+        aead_seal(
+            cipher,
             encrypted_static,
             &key,
             0,
@@ -847,8 +892,7 @@ impl Handshake {
         // key = HMAC(temp, initiator.chaining_key || 0x2)
         let key = b2s_hmac2(&temp, &chaining_key, &[0x02])?;
         // msg.encrypted_timestamp = AEAD(key, 0, TAI64N(), initiator.hash)
-        let timestamp = self.stamper.stamp()?;
-        aead_chacha20_seal(encrypted_timestamp, &key, 0, &timestamp, &hash)?;
+        aead_seal(cipher, encrypted_timestamp, &key, 0, &timestamp, &hash)?;
         // initiator.hash = HASH(initiator.hash || msg.encrypted_timestamp)
         hash = b2s_hash(&hash, encrypted_timestamp);
 
@@ -861,6 +905,7 @@ impl Handshake {
                 hash,
                 ephemeral_private,
                 time_sent: time_now,
+                cipher,
             }),
         );
 
@@ -874,19 +919,27 @@ impl Handshake {
     fn format_handshake_response<'a>(
         &mut self,
         dst: &'a mut [u8],
+        rng: impl RngCore + CryptoRng,
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
         if dst.len() < super::HANDSHAKE_RESP_SZ as usize {
             return Err(WireGuardError::DestinationBufferTooSmall);
         }
 
         let state = std::mem::replace(&mut self.state, HandshakeState::None);
-        let (mut chaining_key, mut hash, peer_ephemeral_public, peer_index) = match state {
+        let (mut chaining_key, mut hash, peer_ephemeral_public, peer_index, cipher) = match state {
             HandshakeState::InitReceived {
                 chaining_key,
                 hash,
                 peer_ephemeral_public,
                 peer_index,
-            } => (chaining_key, hash, peer_ephemeral_public, peer_index),
+                cipher,
+            } => (
+                chaining_key,
+                hash,
+                peer_ephemeral_public,
+                peer_index,
+                cipher,
+            ),
             _ => {
                 tracing::error!(
                     peer = %PubKey::from(self.params.peer_static_public),
@@ -903,11 +956,11 @@ impl Handshake {
         let (encrypted_nothing, _) = rest.split_at_mut(16);
 
         // responder.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519::ReusableSecret::random_from_rng(OsRng);
+        let ephemeral_private = x25519::ReusableSecret::random_from_rng(rng);
         let local_index = self.inc_index();
         // msg.message_type = 2
         // msg.reserved_zero = { 0, 0, 0 }
-        message_type.copy_from_slice(&super::HANDSHAKE_RESP.to_le_bytes());
+        message_type.copy_from_slice(&[super::HANDSHAKE_RESP, 0, 0, 0]);
         // msg.sender_index = little_endian(responder.sender_index)
         sender_index.copy_from_slice(&local_index.to_le_bytes());
         // msg.receiver_index = little_endian(initiator.sender_index)
@@ -949,7 +1002,7 @@ impl Handshake {
         // responder.hash = HASH(responder.hash || temp2)
         hash = b2s_hash(&hash, &temp2);
         // msg.encrypted_nothing = AEAD(key, 0, [empty], responder.hash)
-        aead_chacha20_seal(encrypted_nothing, &key, 0, &[], &hash)?;
+        aead_seal(cipher, encrypted_nothing, &key, 0, &[], &hash)?;
 
         // Derive keys
         // temp1 = HMAC(initiator.chaining_key, [empty])
@@ -969,65 +1022,214 @@ impl Handshake {
                 .ok_or(WireGuardError::InvalidIndex)?,
         )?;
 
-        Ok((dst, Session::new(local_index, peer_index, temp2, temp3)?))
+        Ok((
+            dst,
+            Session::new(local_index, peer_index, temp2, temp3, cipher)?,
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::noise::{Packet, Tunn, HANDSHAKE_INIT_SZ, HANDSHAKE_RESP_SZ};
 
     #[test]
-    fn chacha20_seal_rfc7530_test_vector() {
-        let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
-        let aad: [u8; 12] = [
-            0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
-        ];
-        let key: [u8; 32] = [
-            0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d,
-            0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b,
-            0x9c, 0x9d, 0x9e, 0x9f,
-        ];
-        let nonce: [u8; 12] = [
-            0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
-        ];
-        let mut buffer = vec![0; plaintext.len() + 16];
-
-        aead_chacha20_seal_inner(&mut buffer, &key, nonce, plaintext, &aad).unwrap();
-
-        const EXPECTED_CIPHERTEXT: [u8; 114] = [
-            0xd3, 0x1a, 0x8d, 0x34, 0x64, 0x8e, 0x60, 0xdb, 0x7b, 0x86, 0xaf, 0xbc, 0x53, 0xef,
-            0x7e, 0xc2, 0xa4, 0xad, 0xed, 0x51, 0x29, 0x6e, 0x08, 0xfe, 0xa9, 0xe2, 0xb5, 0xa7,
-            0x36, 0xee, 0x62, 0xd6, 0x3d, 0xbe, 0xa4, 0x5e, 0x8c, 0xa9, 0x67, 0x12, 0x82, 0xfa,
-            0xfb, 0x69, 0xda, 0x92, 0x72, 0x8b, 0x1a, 0x71, 0xde, 0x0a, 0x9e, 0x06, 0x0b, 0x29,
-            0x05, 0xd6, 0xa5, 0xb6, 0x7e, 0xcd, 0x3b, 0x36, 0x92, 0xdd, 0xbd, 0x7f, 0x2d, 0x77,
-            0x8b, 0x8c, 0x98, 0x03, 0xae, 0xe3, 0x28, 0x09, 0x1b, 0x58, 0xfa, 0xb3, 0x24, 0xe4,
-            0xfa, 0xd6, 0x75, 0x94, 0x55, 0x85, 0x80, 0x8b, 0x48, 0x31, 0xd7, 0xbc, 0x3f, 0xf4,
-            0xde, 0xf0, 0x8e, 0x4b, 0x7a, 0x9d, 0xe5, 0x76, 0xd2, 0x65, 0x86, 0xce, 0xc6, 0x4b,
-            0x61, 0x16,
-        ];
-        const EXPECTED_TAG: [u8; 16] = [
-            0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60,
-            0x06, 0x91,
-        ];
-
-        assert_eq!(buffer[..plaintext.len()], EXPECTED_CIPHERTEXT);
-        assert_eq!(buffer[plaintext.len()..], EXPECTED_TAG);
-    }
-
-    #[test]
-    fn symmetric_chacha20_seal_open() {
+    fn symmetric_seal_open() {
         let aad: [u8; 32] = Default::default();
         let key: [u8; 32] = Default::default();
         let counter = 0;
+        let plaintext: [u8; KEY_LEN] = std::array::from_fn(|i| i as u8);
 
-        let mut encrypted_nothing: [u8; 16] = Default::default();
+        for cipher in Cipher::ALL {
+            let mut encrypted_nothing: [u8; TAG_BYTES] = Default::default();
+            aead_seal(*cipher, &mut encrypted_nothing, &key, counter, &[], &aad).unwrap();
+            aead_open(*cipher, &mut [], &key, counter, &encrypted_nothing, &aad).unwrap_or_else(
+                |e| panic!("{:?}: should open what we just sealed: {:?}", cipher, e),
+            );
 
-        aead_chacha20_seal(&mut encrypted_nothing, &key, counter, &[], &aad).unwrap();
+            let mut encrypted = [0u8; KEY_LEN + TAG_BYTES];
+            aead_seal(*cipher, &mut encrypted, &key, counter, &plaintext, &aad).unwrap();
+            let mut decrypted = [0u8; KEY_LEN];
+            aead_open(*cipher, &mut decrypted, &key, counter, &encrypted, &aad).unwrap_or_else(
+                |e| panic!("{:?}: should open what we just sealed: {:?}", cipher, e),
+            );
+            assert_eq!(decrypted, plaintext, "{:?}", cipher);
+        }
+    }
 
-        eprintln!("encrypted_nothing: {:?}", encrypted_nothing);
+    #[test]
+    fn aead_open_erases_buffer_on_error() {
+        let aad: [u8; 32] = Default::default();
+        let key: [u8; 32] = Default::default();
+        let counter = 0;
+        let plaintext: [u8; KEY_LEN] = std::array::from_fn(|i| i as u8);
 
-        aead_chacha20_open(&mut [], &key, counter, &encrypted_nothing, &aad)
-            .expect("Should open what we just sealed");
+        for cipher in Cipher::ALL {
+            let mut encrypted = [0u8; KEY_LEN + TAG_BYTES];
+            aead_seal(*cipher, &mut encrypted, &key, counter, &plaintext, &aad).unwrap();
+
+            // Corrupt the AEAD tag
+            encrypted[KEY_LEN] ^= 1;
+
+            let mut decrypted = [0xffu8; KEY_LEN];
+            let result = aead_open(*cipher, &mut decrypted, &key, counter, &encrypted, &aad);
+
+            assert!(
+                matches!(result, Err(WireGuardError::InvalidAeadTag)),
+                "{:?}",
+                cipher
+            );
+            assert_eq!(decrypted, [0u8; KEY_LEN], "{:?}", cipher);
+        }
+    }
+
+    const INITIATOR_INDEX: u32 = 0xaabbcc01;
+    const RESPONDER_INDEX: u32 = 0x11223301;
+
+    const INITIATOR_STATIC_PRIVATE: &str =
+        "1011111111111111111111111111111111111111111111111111111111111151";
+    const INITIATOR_STATIC_PUBLIC: &str =
+        "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13";
+    const RESPONDER_STATIC_PRIVATE: &str =
+        "2022222222222222222222222222222222222222222222222222222222222262";
+    const RESPONDER_STATIC_PUBLIC: &str =
+        "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20";
+    const INITIATOR_EPHEMERAL_PRIVATE: &str =
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e5f";
+    const RESPONDER_EPHEMERAL_PRIVATE: &str =
+        "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e7f";
+    const TIMESTAMP: &str = "400000006789abcd00000000";
+
+    struct FixedKey([u8; KEY_LEN]);
+
+    impl RngCore for FixedKey {
+        fn next_u32(&mut self) -> u32 {
+            unimplemented!()
+        }
+        fn next_u64(&mut self) -> u64 {
+            unimplemented!()
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            dest.copy_from_slice(&self.0);
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    impl CryptoRng for FixedKey {}
+
+    fn key_bytes(hex_key: &str) -> [u8; KEY_LEN] {
+        hex::decode(hex_key).unwrap().try_into().unwrap()
+    }
+
+    fn handshake(
+        private_key: &str,
+        public_key: &str,
+        peer_public_key: &str,
+        index: u32,
+    ) -> Handshake {
+        Handshake::new(
+            x25519::StaticSecret::from(key_bytes(private_key)),
+            x25519::PublicKey::from(key_bytes(public_key)),
+            x25519::PublicKey::from(key_bytes(peer_public_key)),
+            // subtract 1, so that we get the value of `index` after inc_index() increments this by one
+            index - 1,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn assert_handshake_init_test_vector(cipher: Cipher, expected_init: &str) {
+        let timestamp = hex::decode(TIMESTAMP).unwrap().try_into().unwrap();
+        let mut dst = vec![0u8; HANDSHAKE_INIT_SZ as usize];
+        let rng = FixedKey(key_bytes(INITIATOR_EPHEMERAL_PRIVATE));
+        let mut initiator_handshake = handshake(
+            INITIATOR_STATIC_PRIVATE,
+            INITIATOR_STATIC_PUBLIC,
+            RESPONDER_STATIC_PUBLIC,
+            INITIATOR_INDEX,
+        );
+
+        let init = initiator_handshake
+            .format_handshake_initiation_with(&mut dst, cipher, rng, timestamp)
+            .unwrap();
+        assert_eq!(hex::encode(init), expected_init);
+    }
+
+    fn assert_handshake_resp_test_vector(init: &str, expected_resp: &str) {
+        let init = hex::decode(init).unwrap();
+        let Ok(Packet::HandshakeInit(packet)) = Tunn::parse_incoming_packet(&init) else {
+            panic!("not a handshake initiation");
+        };
+        let mut dst = vec![0u8; HANDSHAKE_RESP_SZ as usize];
+        let rng = FixedKey(key_bytes(RESPONDER_EPHEMERAL_PRIVATE));
+        let mut responder_handshake = handshake(
+            RESPONDER_STATIC_PRIVATE,
+            RESPONDER_STATIC_PUBLIC,
+            INITIATOR_STATIC_PUBLIC,
+            RESPONDER_INDEX,
+        );
+
+        let (resp, _) = responder_handshake
+            .receive_handshake_initialization_with(packet, &mut dst, rng)
+            .unwrap();
+        assert_eq!(hex::encode(resp), expected_resp);
+    }
+
+    #[test]
+    fn aegis256_handshake_test_vector() {
+        const AEGIS256_HANDSHAKE_INIT: &str = concat!(
+            "0100000101ccbbaa8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1a",
+            "d1ba6f3e2138285f4535afd2a34b81a0d5c2de3d33a9c27fdc11af9fda7ce331",
+            "753aa42c6adaaacde6078eb8f905ae4d4ffd3465d0f060211844176154c23be6",
+            "fa9ea84c25f6cdee72457dca549969b2e025f50ff5a9531db8a1bcaf83ab51ad",
+            "9fdb2db700000000000000000000000000000000",
+        );
+        const AEGIS256_HANDSHAKE_RESP: &str = concat!(
+            "020000000133221101ccbbaa358072d6365880d1aeea329adf9121383851ed21",
+            "a28e3b75e965d0d2cd166254a20b73fc6b71e65649cf24e32c199da99e7d9d9f",
+            "f609d2c315172966620d377300000000000000000000000000000000",
+        );
+        assert_handshake_init_test_vector(Cipher::Aegis256, AEGIS256_HANDSHAKE_INIT);
+        assert_handshake_resp_test_vector(AEGIS256_HANDSHAKE_INIT, AEGIS256_HANDSHAKE_RESP);
+    }
+
+    #[test]
+    fn aegis256x2_handshake_test_vector() {
+        const AEGIS256X2_HANDSHAKE_INIT: &str = concat!(
+            "0100000201ccbbaa8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1a",
+            "d1ba6f3e2138285f9f9becd4b681ef91bd2766e9b6e3d407b73ef2b66c6cfbae",
+            "7d1e2ee83de541a3746cd24579797d3871f9d5554b4be20c87ae1cd359932faf",
+            "32ebca7e16dde4fb07715ef1b8fde615300a528d4d0c2e14243242dc78aaf726",
+            "b9f7aa0f00000000000000000000000000000000",
+        );
+        const AEGIS256X2_HANDSHAKE_RESP: &str = concat!(
+            "020000000133221101ccbbaa358072d6365880d1aeea329adf9121383851ed21",
+            "a28e3b75e965d0d2cd16625476fa084fbe691d1b5719e2ec5311fec404dbf11b",
+            "1ee8fb73e29f92397a73585d00000000000000000000000000000000",
+        );
+        assert_handshake_init_test_vector(Cipher::Aegis256X2, AEGIS256X2_HANDSHAKE_INIT);
+        assert_handshake_resp_test_vector(AEGIS256X2_HANDSHAKE_INIT, AEGIS256X2_HANDSHAKE_RESP);
+    }
+
+    #[test]
+    fn aegis256x4_handshake_test_vector() {
+        const AEGIS256X4_HANDSHAKE_INIT: &str = concat!(
+            "0100000301ccbbaa8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1a",
+            "d1ba6f3e2138285fac1817818722b0e6e3848da0622af56007bdaae3e3a4143b",
+            "b3afc67493b2c5f90a983fdfa994b74052511ffb050130bb6787f27752c2e1b4",
+            "c7d54df8c79d830ff4d949aa1b6620ea78a68c932fbcacf8f09d3874ba0b9d8f",
+            "532a2e2f00000000000000000000000000000000",
+        );
+        const AEGIS256X4_HANDSHAKE_RESP: &str = concat!(
+            "020000000133221101ccbbaa358072d6365880d1aeea329adf9121383851ed21",
+            "a28e3b75e965d0d2cd166254315f009942a59c27d073852f147ae7c072db83cc",
+            "bebd939371b157f856bb7e5900000000000000000000000000000000",
+        );
+        assert_handshake_init_test_vector(Cipher::Aegis256X4, AEGIS256X4_HANDSHAKE_INIT);
+        assert_handshake_resp_test_vector(AEGIS256X4_HANDSHAKE_INIT, AEGIS256X4_HANDSHAKE_RESP);
     }
 }

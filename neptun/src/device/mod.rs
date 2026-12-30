@@ -36,6 +36,7 @@ mod test_protect;
 use crate::device::inbound::Inbound;
 use crate::device::outbound::Outbound;
 use crate::device::waker::Waker;
+use crate::noise::cipher::{hardware_supported_ciphers, Cipher};
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::parse_handshake_anon;
 use crate::noise::rate_limiter::RateLimiter;
@@ -49,7 +50,7 @@ use peer::{AllowedIP, Peer};
 use poll::{EventPoll, EventRef, WaitResult};
 use rand_core::{OsRng, RngCore};
 use socket2::{Domain, Protocol, Type};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufReader, BufWriter};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::RawFd;
@@ -341,6 +342,8 @@ pub struct Device {
     conns_drop_requested: AtomicBool,
 
     net_sockets: Arc<packet_workers::NetSockets>,
+
+    supported_ciphers: BTreeSet<Cipher>,
 }
 
 struct ControlThreadData {
@@ -696,6 +699,7 @@ impl Device {
         replace_ips: bool,
         endpoint: Option<SocketAddr>,
         allowed_ips: &[AllowedIP],
+        supported_ciphers: Option<BTreeSet<Cipher>>,
         keepalive: Option<u16>,
         preshared_key: Option<[u8; 32]>,
     ) -> Result<(), Error> {
@@ -706,6 +710,8 @@ impl Device {
         }
 
         if let Some(peer) = self.peers.get(&pub_key) {
+            let _span = peer_span(pub_key);
+
             if let Some(endpoint) = endpoint {
                 peer.set_endpoint(endpoint);
             }
@@ -728,13 +734,24 @@ impl Device {
             for AllowedIP { addr, cidr } in allowed_ips {
                 self.peers_by_ip.insert(*addr, *cidr as _, Arc::clone(peer));
             }
+
+            if let Some(ciphers) = supported_ciphers {
+                peer.set_ciphers(ciphers, &self.supported_ciphers);
+            }
         } else {
             if update_only {
                 return Ok(());
             }
 
             return self
-                .new_peer(pub_key, endpoint, allowed_ips, keepalive, preshared_key)
+                .new_peer(
+                    pub_key,
+                    endpoint,
+                    allowed_ips,
+                    supported_ciphers,
+                    keepalive,
+                    preshared_key,
+                )
                 .and(Ok(()));
         }
 
@@ -746,6 +763,7 @@ impl Device {
         pub_key: x25519_dalek::PublicKey,
         endpoint: Option<SocketAddr>,
         allowed_ips: &[AllowedIP],
+        supported_ciphers: Option<BTreeSet<Cipher>>,
         keepalive: Option<u16>,
         preshared_key: Option<[u8; 32]>,
     ) -> Result<Arc<Peer>, Error> {
@@ -777,6 +795,9 @@ impl Device {
             preshared_key,
             self.config.protect.clone(),
         ));
+        if let Some(ciphers) = supported_ciphers {
+            peer.set_ciphers(ciphers, &self.supported_ciphers);
+        }
 
         self.peers.insert(pub_key, Arc::clone(&peer));
         self.peers_by_idx.insert(next_index, Arc::clone(&peer));
@@ -799,7 +820,9 @@ impl Device {
         // Create a tunnel device
         let iface = Arc::new(tun.set_non_blocking()?);
         let mtu = iface.mtu()?;
-        Self::new_with_iface(iface, mtu, config)
+        let supported_ciphers = hardware_supported_ciphers();
+        tracing::info!("Ciphers supported by the device: {:?}", supported_ciphers);
+        Self::new_with_iface(iface, mtu, config, supported_ciphers)
     }
 
     #[cfg(test)]
@@ -809,13 +832,19 @@ impl Device {
         config: DeviceConfig,
     ) -> Result<Device, Error> {
         let iface = Arc::new(tun.set_non_blocking()?);
-        Self::new_with_iface(iface, mtu, config)
+        Self::new_with_iface(
+            iface,
+            mtu,
+            config,
+            BTreeSet::from([Cipher::ChaCha20Poly1305]),
+        )
     }
 
     fn new_with_iface(
         iface: Arc<TunSocket>,
         mtu: usize,
         config: DeviceConfig,
+        supported_ciphers: BTreeSet<Cipher>,
     ) -> Result<Device, Error> {
         let poll = EventPoll::<Handler>::new()?;
 
@@ -846,6 +875,7 @@ impl Device {
             handshake_queue: Mutex::new(VecDeque::new()),
             conns_drop_requested: AtomicBool::new(false),
             net_sockets: Default::default(),
+            supported_ciphers,
         };
 
         if device.config.open_uapi_socket {
@@ -1665,7 +1695,7 @@ mod tests {
             .map(|i| {
                 let key = x25519::StaticSecret::random_from_rng(&mut OsRng);
                 let peer = device
-                    .new_peer(x25519::PublicKey::from(&key), None, &[], None, None)
+                    .new_peer(x25519::PublicKey::from(&key), None, &[], None, None, None)
                     .unwrap();
                 (peer, SocketAddr::from((Ipv4Addr::LOCALHOST, 50000 + i)))
             })
@@ -1752,7 +1782,7 @@ mod tests {
         device.open_listen_socket(0).unwrap();
         let key = x25519::StaticSecret::random_from_rng(&mut OsRng);
         let peer = device
-            .new_peer(x25519::PublicKey::from(&key), None, &[], None, None)
+            .new_peer(x25519::PublicKey::from(&key), None, &[], None, None, None)
             .unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 50000));
 
@@ -1869,7 +1899,17 @@ mod tests {
         let listen_port = device.listen_port;
         // Deliberately no endpoint configured: it must be learned from packets.
         device
-            .update_peer(client_public, false, false, false, None, &[], None, None)
+            .update_peer(
+                client_public,
+                false,
+                false,
+                false,
+                None,
+                &[],
+                None,
+                None,
+                None,
+            )
             .unwrap();
 
         let interface_lock = Arc::new(Lock::new(device));

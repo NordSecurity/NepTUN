@@ -3,18 +3,22 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::PacketData;
-use crate::noise::errors::WireGuardError;
+use crate::noise::{
+    aead::{AeadKey, TAG_BYTES},
+    cipher::Cipher,
+    errors::WireGuardError,
+};
 use parking_lot::Mutex;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct Session {
     pub(crate) receiving_index: u32,
     sending_index: u32,
-    receiver: LessSafeKey,
-    sender: LessSafeKey,
+    receiver: AeadKey,
+    sender: AeadKey,
     sending_key_counter: AtomicUsize,
     receiving_key_counter: Mutex<ReceivingKeyCounterValidator>,
+    cipher: Cipher,
 }
 
 impl std::fmt::Debug for Session {
@@ -30,7 +34,7 @@ impl std::fmt::Debug for Session {
 /// Where encrypted data resides in a data packet
 pub(crate) const DATA_OFFSET: usize = 16;
 /// The overhead of the AEAD
-const AEAD_SIZE: usize = 16;
+const AEAD_SIZE: usize = TAG_BYTES;
 
 // Receiving buffer constants
 const WORD_SIZE: u64 = 64;
@@ -172,25 +176,25 @@ impl Session {
         peer_index: u32,
         receiving_key: [u8; 32],
         sending_key: [u8; 32],
+        cipher: Cipher,
     ) -> Result<Session, WireGuardError> {
         Ok(Session {
             receiving_index: local_index,
             sending_index: peer_index,
-            receiver: LessSafeKey::new(
-                UnboundKey::new(&CHACHA20_POLY1305, &receiving_key)
-                    .map_err(|_| WireGuardError::RingUnspecifiedError)?,
-            ),
-            sender: LessSafeKey::new(
-                UnboundKey::new(&CHACHA20_POLY1305, &sending_key)
-                    .map_err(|_| WireGuardError::RingUnspecifiedError)?,
-            ),
+            receiver: AeadKey::new(cipher, receiving_key)?,
+            sender: AeadKey::new(cipher, sending_key)?,
             sending_key_counter: AtomicUsize::new(0),
             receiving_key_counter: Mutex::new(Default::default()),
+            cipher,
         })
     }
 
     pub(super) fn local_index(&self) -> usize {
         self.receiving_index as usize
+    }
+
+    pub(super) fn cipher(&self) -> Cipher {
+        self.cipher
     }
 
     /// Returns true if receiving counter is good to use
@@ -232,39 +236,27 @@ impl Session {
         let (receiver_index, rest) = rest.split_at_mut(4);
         let (counter, data) = rest.split_at_mut(8);
 
-        message_type.copy_from_slice(&super::DATA.to_le_bytes());
+        message_type.copy_from_slice(&[super::DATA, 0, 0, 0]);
         receiver_index.copy_from_slice(&self.sending_index.to_le_bytes());
         counter.copy_from_slice(&sending_key_counter.to_le_bytes());
 
         // TODO: spec requires padding to 16 bytes, but actually works fine without it
-        let n = {
-            let mut nonce = [0u8; 12];
-            nonce
-                .get_mut(4..12)
-                .ok_or(WireGuardError::InvalidIndex)?
-                .copy_from_slice(&sending_key_counter.to_le_bytes());
-            self.sender
-                .seal_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(&[]),
-                    data.get_mut(..payload_len)
-                        .ok_or(WireGuardError::InvalidLength)?,
-                )
-                .map(|tag| {
-                    #[allow(clippy::indexing_slicing)]
-                    {
-                        data[payload_len..payload_len + AEAD_SIZE].copy_from_slice(tag.as_ref());
-                    }
-                    payload_len + AEAD_SIZE
-                })
-                .map_err(|e| {
-                    tracing::error!("Failed to encrypt a packet {}", e);
-                    WireGuardError::CryptoFailed
-                })?
-        };
+        let (payload, rest) = data
+            .split_at_mut_checked(payload_len)
+            .ok_or(WireGuardError::InvalidLength)?;
+        let tag = rest
+            .first_chunk_mut::<TAG_BYTES>()
+            .ok_or(WireGuardError::InvalidLength)?;
+        *tag = self
+            .sender
+            .seal_in_place(sending_key_counter, &[], payload)
+            .map_err(|e| {
+                tracing::error!("Failed to encrypt a packet {:?}", e);
+                e
+            })?;
 
         packet_buffer
-            .get_mut(..DATA_OFFSET + n)
+            .get_mut(..DATA_OFFSET + payload_len + AEAD_SIZE)
             .ok_or(WireGuardError::InvalidLength)
     }
 
@@ -288,27 +280,20 @@ impl Session {
         // Don't reuse counters, in case this is a replay attack we want to quickly check the counter without running expensive decryption
         self.receiving_counter_quick_check(packet.counter)?;
 
-        let ret = {
-            let mut nonce = [0u8; 12];
-            nonce
-                .get_mut(4..12)
-                .ok_or(WireGuardError::InvalidIndex)?
-                .copy_from_slice(&packet.counter.to_le_bytes());
-            dst.get_mut(..ct_len)
-                .ok_or(WireGuardError::InvalidLength)?
-                .copy_from_slice(packet.encrypted_encapsulated_packet);
-            self.receiver
-                .open_in_place(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(&[]),
-                    dst.get_mut(..ct_len).ok_or(WireGuardError::InvalidLength)?,
-                )
-                .map_err(|_| WireGuardError::InvalidAeadTag)?
-        };
+        let (ciphertext, tag) = packet
+            .encrypted_encapsulated_packet
+            .split_last_chunk::<TAG_BYTES>()
+            .ok_or(WireGuardError::InvalidLength)?;
+        let plaintext = dst
+            .get_mut(..ciphertext.len())
+            .ok_or(WireGuardError::InvalidLength)?;
+        plaintext.copy_from_slice(ciphertext);
+        self.receiver
+            .open_in_place(packet.counter, &[], plaintext, tag)?;
 
         // After decryption is done, check counter again, and mark as received
         self.receiving_counter_mark(packet.counter)?;
-        Ok(ret)
+        Ok(plaintext)
     }
 
     /// Returns the estimated downstream packet loss for this session
@@ -341,25 +326,17 @@ impl Session {
             return Err(WireGuardError::WrongIndex);
         };
 
-        let ret = {
-            let mut nonce = [0u8; 12];
-            nonce
-                .get_mut(4..12)
-                .ok_or(WireGuardError::InvalidIndex)?
-                .copy_from_slice(&packet.counter.to_le_bytes());
-            dst.get_mut(..ct_len)
-                .ok_or(WireGuardError::InvalidLength)?
-                .copy_from_slice(packet.encrypted_encapsulated_packet);
-            decrypt_key
-                .open_in_place(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(&[]),
-                    dst.get_mut(..ct_len).ok_or(WireGuardError::InvalidLength)?,
-                )
-                .map_err(|_| WireGuardError::InvalidAeadTag)?
-        };
+        let (ciphertext, tag) = packet
+            .encrypted_encapsulated_packet
+            .split_last_chunk::<TAG_BYTES>()
+            .ok_or(WireGuardError::InvalidLength)?;
+        let plaintext = dst
+            .get_mut(..ciphertext.len())
+            .ok_or(WireGuardError::InvalidLength)?;
+        plaintext.copy_from_slice(ciphertext);
+        decrypt_key.open_in_place(packet.counter, &[], plaintext, tag)?;
 
-        Ok(ret)
+        Ok(plaintext)
     }
 }
 
@@ -373,6 +350,9 @@ pub fn message_data_len(plain_text_len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::noise::aead::KEY_LEN;
+    use std::convert::TryInto;
+
     #[test]
     fn test_replay_counter() {
         let mut c: ReceivingKeyCounterValidator = Default::default();
@@ -421,5 +401,39 @@ mod tests {
         assert!(c.mark_did_receive(N_BITS * 3 + 70).is_err());
         assert!(c.mark_did_receive(N_BITS * 3 + 71).is_err());
         assert!(c.mark_did_receive(N_BITS * 3 + 72).is_err());
+    }
+
+    #[test]
+    fn aegis256_transport_data_test_vector() {
+        const RECEIVER_INDEX: u32 = 0x22222222;
+        const SENDING_KEY: &str =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const RECEIVING_KEY: &str =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const PLAINTEXT: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        const EXPECTED_PACKET: &str = concat!(
+            "04000000222222220000000000000000",
+            "1cb0e09d45125f7acf8d62332be7d454e5a7ddc64df078fe1b239e6d1d21d7fb",
+            "4e99a10951e08ab353f5c4f5dfc178cc",
+        );
+
+        let sending_key: [u8; KEY_LEN] = hex::decode(SENDING_KEY).unwrap().try_into().unwrap();
+        let receiving_key: [u8; KEY_LEN] = hex::decode(RECEIVING_KEY).unwrap().try_into().unwrap();
+        let sender = Session::new(
+            0,
+            RECEIVER_INDEX,
+            receiving_key,
+            sending_key,
+            Cipher::Aegis256,
+        )
+        .unwrap();
+
+        let plaintext = hex::decode(PLAINTEXT).unwrap();
+        let mut buffer = vec![0u8; DATA_OFFSET + plaintext.len() + TAG_BYTES];
+        buffer[DATA_OFFSET..][..plaintext.len()].copy_from_slice(&plaintext);
+        let packet = sender
+            .format_packet_data(plaintext.len(), &mut buffer)
+            .unwrap();
+        assert_eq!(hex::encode(packet), EXPECTED_PACKET);
     }
 }
