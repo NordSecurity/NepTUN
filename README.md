@@ -25,6 +25,51 @@ It is also possible to use with [wg-quick](https://git.zx2c4.com/WireGuard/about
 
 `sudo WG_QUICK_USERSPACE_IMPLEMENTATION=neptun-cli WG_SUDO=1 wg-quick up CONFIGURATION`
 
+### AEGIS ciphers
+
+Besides the standard ChaCha20-Poly1305, NepTUN can encrypt the handshake and transport data with AEGIS-256, AEGIS-256X2 or AEGIS-256X4. AEGIS can only work between the peers that both implement it. A peer stays on ChaCha20-Poly1305 unless explicitly configured otherwise, so standard WireGuard peers are not affected.
+
+At the moment only `x86_64` and `aarch64` architectures can support AEGIS. The table below describes the CPU instruction sets required for each AEGIS variant.
+
+Cipher      | x86_64                 | aarch64
+------------|------------------------|---------
+AEGIS-256   | AES, AVX               | AES
+AEGIS-256X2 | AEGIS-256 + VAES, AVX2 | AES
+AEGIS-256X4 | AEGIS-256X2 + AVX512F  | not used
+
+#### Cipher selection
+
+The cipher is not negotiated. For each peer, NepTUN selects the most preferred cipher from the intersection of the following two sets:
+- ciphers accelerated by the hardware on which the NepTUN device runs (plus standard ChaCha20-Poly1305)
+- the peer's configured supported ciphers (plus standard ChaCha20-Poly1305)
+
+The order of preference is AEGIS-256X4, AEGIS-256X2, AEGIS-256 and ChaCha20-Poly1305.
+
+#### Configuration
+
+Ciphers are configured through the following UAPI keys for a peer:
+- `supported_ciphers` (both set and get): a comma-separated list of IANA AEAD names without whitespace
+- `selected_cipher` (get only): the cipher of the current session (thus, available only after a successful handshake)
+
+Values allowed for `supported_ciphers` are:
+- `AEAD_CHACHA20_POLY1305`
+- `AEAD_AEGIS256`
+- `AEAD_AEGIS256X2`
+- `AEAD_AEGIS256X4`
+
+A script is available for configuring the peer's supported ciphers, _i.e._, `neptun-tools/wg-cipher.py`. It allows for reading and setting the ciphers on already existing peers (_e.g._, added with `wg` or `wg-quick`).
+
+For example, to set `supported_ciphers` to ChaCha20-Poly1305, AEGIS-256 and AEGIS-256X2 for a peer, run:
+```shell
+sudo python3 neptun-tools/wg-cipher.py set IFACE PEER_PUBKEY_B64 AEAD_AEGIS256,AEAD_AEGIS256X2
+```
+where `IFACE` is the name of the NepTUN device and `PEER_PUBKEY_B64` is the peer's Base64-encoded public key. Note that ChaCha20-Poly1305 is always included, even if not explicitly set.
+
+In order to get the `supported_ciphers` for all the peers configured (and their `selected_cipher`s, if they have an active session):
+```shell
+sudo python3 neptun-tools/wg-cipher.py get IFACE
+```
+
 ### Testing
 
 The project uses Cargo features to gate tests by their requirements.
