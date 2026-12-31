@@ -35,7 +35,7 @@ use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::parse_handshake_anon;
 use crate::noise::obfuscation::{has_cookie_reply_size, Obfuscation};
 use crate::noise::rate_limiter::RateLimiter;
-use crate::noise::{Packet, Tunn, TunnResult};
+use crate::noise::{Packet, PacketCookieReply, Tunn, TunnResult};
 use crate::serialization::PubKey;
 use crate::x25519;
 use allowed_ips::AllowedIps;
@@ -1182,7 +1182,7 @@ impl Device {
                                 }
                                 Err(TunnResult::Err(WireGuardError::InvalidPacket)) => {
                                     match d.parse_cookie_reply(packet, sock) {
-                                        Some(packet) => packet,
+                                        Some(reply) => Packet::PacketCookieReply(reply),
                                         None => {
                                             debug!("failed to parse the packet");
                                             continue;
@@ -1452,7 +1452,7 @@ impl Device {
         &self,
         packet: &'a mut [u8],
         source: SocketAddr,
-    ) -> Option<Packet<'a>> {
+    ) -> Option<PacketCookieReply<'a>> {
         if self.config.obfuscation == Obfuscation::Off || !has_cookie_reply_size(packet) {
             return None;
         }
@@ -1462,7 +1462,10 @@ impl Device {
             .values()
             .find(|peer| peer.endpoint().addr == Some(source))?;
         let message_len = peer.tunnel.lock().unmask_cookie_reply(packet).ok()?;
-        Tunn::parse_incoming_packet(packet.get(..message_len)?).ok()
+        match Tunn::parse_incoming_packet(packet.get(..message_len)?) {
+            Ok(Packet::PacketCookieReply(reply)) => Some(reply),
+            _ => None,
+        }
     }
 }
 
@@ -2222,6 +2225,45 @@ mod tests {
             resend_handshake_until_connected(&handle_a, &public_key_b);
             assert_delivered(&tun_a, &tun_b, &random_udp_packet(TUNNEL_IP_A, TUNNEL_IP_B));
             assert_delivered(&tun_b, &tun_a, &random_udp_packet(TUNNEL_IP_B, TUNNEL_IP_A));
+        }
+    }
+
+    #[test]
+    fn initiation_with_invalid_mac1_is_not_accepted_as_a_cookie_reply() {
+        const OBFUSCATION: Obfuscation = Obfuscation::HeaderMaskAndPadding;
+        const FORCE_RESEND: bool = true;
+        const INITIATIONS: usize = 200;
+        const PEER_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+
+        let (mut device, _tun) = listening_mock_device(OBFUSCATION);
+        let (peer, _peer_tun) = listening_mock_device(OBFUSCATION);
+        let (_, peer_public_key) = *peer.key_pair.as_ref().unwrap();
+        add_peer(&mut device, &peer, LOOPBACK_V4, PEER_TUNNEL_IP);
+        let peer_endpoint = SocketAddr::new(LOOPBACK_V4, peer.listen_port);
+        let rate_limiter = device.rate_limiter.as_ref().unwrap();
+
+        let mut initiator_to_peer = Tunn::new(
+            x25519::StaticSecret::random_from_rng(OsRng),
+            peer_public_key,
+            None,
+            None,
+            0,
+            None,
+            OBFUSCATION,
+        )
+        .unwrap();
+
+        for _ in 0..INITIATIONS {
+            let mut buffer = [0u8; MAX_PKT_SIZE];
+            let TunnResult::WriteToNetwork(packet) =
+                initiator_to_peer.format_handshake_initiation(&mut buffer, FORCE_RESEND)
+            else {
+                panic!("Failed to create a handshake initiation.");
+            };
+
+            rate_limiter.unmask(packet).unwrap();
+            let accepted = device.parse_cookie_reply(packet, peer_endpoint);
+            assert!(accepted.is_none(), "accepted: {:?}", accepted);
         }
     }
 
