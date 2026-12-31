@@ -1457,15 +1457,28 @@ impl Device {
             return None;
         }
 
-        let peer = self
+        let message_len = self
             .peers
             .values()
-            .find(|peer| peer.endpoint().addr == Some(source))?;
-        let message_len = peer.tunnel.lock().unmask_cookie_reply(packet).ok()?;
-        match Tunn::parse_incoming_packet(packet.get(..message_len)?) {
-            Ok(Packet::PacketCookieReply(reply)) => Some(reply),
-            _ => None,
-        }
+            .filter(|peer| peer.endpoint().addr == Some(source))
+            .find_map(|peer| {
+                let tunnel = peer.tunnel.lock();
+                let message_len = tunnel.unmask_cookie_reply(packet).ok()?;
+                if as_cookie_reply(packet.get(..message_len)?).is_some() {
+                    return Some(message_len);
+                }
+                // The second call undoes the first one, so the next peer gets the same packet
+                tunnel.unmask_cookie_reply(packet).ok()?;
+                None
+            })?;
+        as_cookie_reply(packet.get(..message_len)?)
+    }
+}
+
+fn as_cookie_reply(message: &[u8]) -> Option<PacketCookieReply<'_>> {
+    match Tunn::parse_incoming_packet(message) {
+        Ok(Packet::PacketCookieReply(reply)) => Some(reply),
+        _ => None,
     }
 }
 
@@ -1663,6 +1676,7 @@ mod tests {
     const MOCK_MTU: usize = 1420;
     const LOOPBACK_V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    const ALWAYS_UNDER_LOAD: u64 = 0;
     const UDP_TEST_CASES: [(Obfuscation, IpAddr); 4] = [
         (Obfuscation::Off, LOOPBACK_V4),
         (Obfuscation::HeaderMaskAndPadding, LOOPBACK_V4),
@@ -2192,7 +2206,6 @@ mod tests {
 
     #[test_log::test]
     fn device_under_load_needs_a_cookie() {
-        const ALWAYS_UNDER_LOAD: u64 = 0;
         const OTHER_PEERS: u8 = 8;
         const TUNNEL_IP_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
         const TUNNEL_IP_B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
@@ -2264,6 +2277,61 @@ mod tests {
             rate_limiter.unmask(packet).unwrap();
             let accepted = device.parse_cookie_reply(packet, peer_endpoint);
             assert!(accepted.is_none(), "accepted: {:?}", accepted);
+        }
+    }
+
+    #[test]
+    fn cookie_replies_from_peers_with_the_same_endpoint_are_accepted() {
+        const OBFUSCATION: Obfuscation = Obfuscation::HeaderMaskAndPadding;
+        const FORCE_RESEND: bool = false;
+        const SERVERS: u8 = 4;
+        const SHARED_PORT: u16 = 51820;
+
+        let shared_endpoint = SocketAddr::new(LOOPBACK_V4, SHARED_PORT);
+        let (mut client, _tun) = listening_mock_device(OBFUSCATION);
+        let server_keys: Vec<x25519::PublicKey> = (0..SERVERS)
+            .map(|i| {
+                let (mut server, _tun) = listening_mock_device(OBFUSCATION);
+                server.listen_port = SHARED_PORT;
+                add_peer(
+                    &mut client,
+                    &server,
+                    LOOPBACK_V4,
+                    Ipv4Addr::new(10, 0, 0, i),
+                );
+                server.key_pair.as_ref().unwrap().1
+            })
+            .collect();
+        let client_rate_limiter = client.rate_limiter.as_ref().unwrap();
+
+        for server_key in server_keys {
+            let mut tunnel = client.peers[&server_key].tunnel.lock();
+            let mut init = [0u8; MAX_PKT_SIZE];
+            let TunnResult::WriteToNetwork(init) =
+                tunnel.format_handshake_initiation(&mut init, FORCE_RESEND)
+            else {
+                panic!("Failed to create a handshake initiation.");
+            };
+            drop(tunnel);
+
+            let server_rate_limiter = RateLimiter::new(&server_key, ALWAYS_UNDER_LOAD, OBFUSCATION);
+            let init_len = server_rate_limiter.unmask(init).unwrap();
+            let mut reply = [0u8; MAX_PKT_SIZE];
+            let Err(TunnResult::WriteToNetwork(reply)) =
+                server_rate_limiter.verify_packet(Some(LOOPBACK_V4), &init[..init_len], &mut reply)
+            else {
+                panic!("Expected a cookie reply.");
+            };
+
+            client_rate_limiter.unmask(reply).unwrap();
+            let reply = client
+                .parse_cookie_reply(reply, shared_endpoint)
+                .expect("The cookie reply was dropped.");
+            let result = client.peers[&server_key]
+                .tunnel
+                .lock()
+                .handle_verified_packet(Packet::PacketCookieReply(reply), &mut []);
+            assert!(matches!(result, TunnResult::Done), "{:?}", result);
         }
     }
 
